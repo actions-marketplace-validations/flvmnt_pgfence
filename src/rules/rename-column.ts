@@ -15,7 +15,7 @@ import { makePreview } from '../parser.js';
 
 export function checkRenameColumn(
   stmt: ParsedStatement,
-  _config: PgfenceConfig,
+  config: PgfenceConfig,
 ): CheckResult[] {
   if (stmt.nodeType !== 'RenameStmt') return [];
 
@@ -32,6 +32,16 @@ export function checkRenameColumn(
   if (node.renameType === 'OBJECT_COLUMN') {
     const oldName = node.subname ?? '<unknown>';
     const newName = node.newname ?? '<unknown>';
+    const safeRewrite = config.minPostgresVersion < 14
+      ? {
+          description: 'Pre-PG14: RENAME COLUMN still takes ACCESS EXCLUSIVE lock, so plan a maintenance window or use expand/contract.',
+          steps: [
+            `-- Pre-PG14, there is no non-blocking alternative for RENAME COLUMN.`,
+            `-- Use expand/contract if you need a zero-downtime migration: add the new column, backfill, switch reads, then drop the old column.`,
+          ],
+        }
+      : undefined;
+
     results.push({
       statement: stmt.sql,
       statementPreview: makePreview(stmt.sql),
@@ -39,20 +49,11 @@ export function checkRenameColumn(
       lockMode: LockMode.ACCESS_EXCLUSIVE,
       blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
       risk: RiskLevel.LOW,
-      message: `RENAME COLUMN "${oldName}" TO "${newName}" — acquires ACCESS EXCLUSIVE lock (instant metadata-only on PG14+)`,
+      message: config.minPostgresVersion >= 14
+        ? `RENAME COLUMN "${oldName}" TO "${newName}": instant metadata-only (ACCESS EXCLUSIVE lock is brief)`
+        : `RENAME COLUMN "${oldName}" TO "${newName}": acquires ACCESS EXCLUSIVE lock`,
       ruleId: 'rename-column',
-      safeRewrite: {
-        description:
-          'Instant on PG14+. On older versions, use expand/contract: add new column, migrate reads, drop old.',
-        steps: [
-          `-- PG14+: This is instant (metadata-only), generally safe for short-lived lock`,
-          `-- Pre-PG14 expand/contract:`,
-          `ALTER TABLE ${tableName} ADD COLUMN ${newName} <type>;`,
-          `-- Backfill ${newName} from ${oldName} in batches`,
-          `-- Update application to read from ${newName}`,
-          `-- Drop old column after verification`,
-        ],
-      },
+      ...(safeRewrite ? { safeRewrite } : {}),
     });
   }
 
@@ -66,7 +67,7 @@ export function checkRenameColumn(
       lockMode: LockMode.ACCESS_EXCLUSIVE,
       blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
       risk: RiskLevel.HIGH,
-      message: `RENAME TABLE "${oldName}" TO "${newName}" — acquires ACCESS EXCLUSIVE lock and breaks all queries, views, and foreign keys referencing the old name`,
+      message: `RENAME TABLE "${oldName}" TO "${newName}": acquires ACCESS EXCLUSIVE lock and breaks all queries, views, and foreign keys referencing the old name`,
       ruleId: 'rename-table',
       safeRewrite: {
         description: 'Use a view to maintain backwards compatibility during transition',
@@ -75,8 +76,33 @@ export function checkRenameColumn(
           `ALTER TABLE ${oldName} RENAME TO ${newName};`,
           `-- 2. Create a view with the old name for backwards compatibility:`,
           `CREATE VIEW ${oldName} AS SELECT * FROM ${newName};`,
+          `-- This simple view is auto-updatable: SELECT, INSERT, UPDATE, DELETE all work through it.`,
           `-- 3. Migrate all application references to the new name`,
           `-- 4. Drop the view after all references are updated`,
+        ],
+      },
+    });
+  }
+
+  if (node.renameType === 'OBJECT_SCHEMA') {
+    const oldName = node.subname ?? '<unknown>';
+    const newName = node.newname ?? '<unknown>';
+    results.push({
+      statement: stmt.sql,
+      statementPreview: makePreview(stmt.sql),
+      tableName: null,
+      lockMode: LockMode.ACCESS_EXCLUSIVE,
+      blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+      risk: RiskLevel.HIGH,
+      message: `RENAME SCHEMA "${oldName}" TO "${newName}": acquires ACCESS EXCLUSIVE lock and breaks all schema-qualified queries, views, functions, and ORM configs that reference "${oldName}"`,
+      ruleId: 'rename-schema',
+      safeRewrite: {
+        description: 'Schema renames have no non-blocking alternative. Prefer creating a new schema and migrating objects.',
+        steps: [
+          `-- Create the target schema first, then migrate objects one by one.`,
+          `-- Move tables, views, and functions with ALTER ... SET SCHEMA.`,
+          `-- Update application code, ORM configs, and connection strings to use "${newName}".`,
+          `-- Drop the old schema only after all references to "${oldName}" are gone.`,
         ],
       },
     });

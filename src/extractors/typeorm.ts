@@ -4,15 +4,16 @@
  * Uses @typescript-eslint/typescript-estree to walk the TS AST and
  * extract SQL from queryRunner.query() calls in the up() method.
  *
- * Never uses regex. Warns on dynamic SQL — never silently ignores it.
+ * Never uses regex. Warns on dynamic SQL, never silently ignores it.
  */
 
-import { readFile } from 'node:fs/promises';
 import type { ExtractionResult, ExtractionWarning } from '../types.js';
+import { readTextMigrationFile } from './file-guards.js';
 
 interface TSNode {
   type: string;
   loc?: { start: { line: number; column: number }; end: { line: number; column: number } };
+  range?: [number, number];
   [key: string]: unknown;
 }
 
@@ -22,18 +23,72 @@ interface UpMethodInfo {
   autoCommit: boolean;
 }
 
+const TYPEORM_BUILDER_METHODS = new Set([
+  // Table operations
+  'createTable', 'dropTable', 'renameTable', 'clearTable',
+  // Column operations (singular + plural)
+  'addColumn', 'addColumns',
+  'dropColumn', 'dropColumns',
+  'changeColumn', 'changeColumns',
+  'renameColumn',
+  // Index operations (singular + plural)
+  'createIndex', 'createIndices',
+  'dropIndex', 'dropIndices',
+  // Unique constraint (singular + plural)
+  'createUniqueConstraint', 'createUniqueConstraints',
+  'dropUniqueConstraint', 'dropUniqueConstraints',
+  // Foreign key (singular + plural)
+  'createForeignKey', 'createForeignKeys',
+  'dropForeignKey', 'dropForeignKeys',
+  // Primary key
+  'createPrimaryKey', 'dropPrimaryKey', 'updatePrimaryKeys',
+  // Check constraint (singular + plural)
+  'createCheckConstraint', 'createCheckConstraints',
+  'dropCheckConstraint', 'dropCheckConstraints',
+  // Exclusion constraint (singular + plural)
+  'createExclusionConstraint', 'createExclusionConstraints',
+  'dropExclusionConstraint', 'dropExclusionConstraints',
+  // View operations
+  'createView', 'dropView',
+  // Schema/database operations
+  'createSchema', 'dropSchema',
+]);
+
 export async function extractTypeORMSQL(filePath: string): Promise<ExtractionResult> {
-  const source = await readFile(filePath, 'utf8');
+  const source = await readTextMigrationFile(filePath);
+  return extractTypeORMSQLFromSource(source, filePath);
+}
+
+export async function extractTypeORMSQLFromSource(
+  source: string,
+  filePath = '<memory>',
+): Promise<ExtractionResult> {
   const warnings: ExtractionWarning[] = [];
   const queries: string[] = [];
+  const sourceRanges: Array<{ startOffset: number; endOffset: number }> = [];
 
   // Dynamic import to keep typescript-estree as devDependency
   const { parse } = await import('@typescript-eslint/typescript-estree');
-  const ast = parse(source, {
-    loc: true,
-    range: true,
-    jsx: false,
-  }) as unknown as TSNode;
+  let ast: TSNode;
+  try {
+    ast = parse(source, {
+      loc: true,
+      range: true,
+      jsx: false,
+    }) as unknown as TSNode;
+  } catch (err) {
+    // A syntax error in the migration source must not abort the whole batch.
+    // Surface this single file as unanalyzable and let analysis continue.
+    const message = err instanceof Error ? err.message : String(err);
+    warnings.push({
+      filePath,
+      line: 1,
+      column: 0,
+      message: `Could not parse TypeORM migration source: ${message}; this file could not be analyzed`,
+      unanalyzable: true,
+    });
+    return { sql: '', warnings };
+  }
 
   // Find the up() method in the class
   const upInfo = findUpMethod(ast);
@@ -43,36 +98,88 @@ export async function extractTypeORMSQL(filePath: string): Promise<ExtractionRes
       line: 1,
       column: 0,
       message: 'No up() method found in TypeORM migration',
+      unanalyzable: true,
     });
     return { sql: '', warnings };
   }
 
   // Walk the up() method body to find <paramName>.query() calls
-  walkNode(upInfo.body, (node: TSNode) => {
-    if (
-      node.type === 'CallExpression' &&
-      isQueryRunnerQuery(node, upInfo.paramName)
-    ) {
-      const args = node.arguments as TSNode[];
-      if (args.length === 0) return;
+  // Gap 11: track conditional depth to warn about conditional SQL
+  const conditionalTypes = new Set(['IfStatement', 'ConditionalExpression', 'SwitchCase']);
+  const queryRunnerNames = new Set([upInfo.paramName]);
+  const managerNames = new Set<string>();
+  const queryFunctionNames = new Set<string>();
+  let conditionalDepth = 0;
 
-      const arg = args[0];
-      const extracted = extractStringValue(arg);
-      if (extracted !== null) {
-        queries.push(extracted);
-      } else {
-        const loc = arg.loc?.start ?? { line: 0, column: 0 };
-        warnings.push({
-          filePath,
-          line: loc.line,
-          column: loc.column,
-          message: 'Dynamic SQL — cannot statically analyze queryRunner.query() argument',
-        });
+  walkNodeWithContext(upInfo.body, {
+    enter(node: TSNode) {
+      if (conditionalTypes.has(node.type)) conditionalDepth++;
+
+      if (node.type === 'VariableDeclarator') {
+        trackTypeORMAlias(node, queryRunnerNames, managerNames, queryFunctionNames);
       }
-    }
+
+      if (node.type === 'CallExpression') {
+        // Check for builder API calls (queryRunner.createTable(), etc.)
+        const callee = node.callee as TSNode;
+        if (
+          callee?.type === 'MemberExpression' &&
+          (callee.object as TSNode)?.type === 'Identifier' &&
+          queryRunnerNames.has((callee.object as TSNode).name as string) &&
+          (callee.property as TSNode)?.type === 'Identifier' &&
+          TYPEORM_BUILDER_METHODS.has((callee.property as TSNode).name as string)
+        ) {
+          const methodName = (callee.property as TSNode).name as string;
+          const loc = node.loc?.start ?? { line: 0, column: 0 };
+          warnings.push({
+            filePath,
+            line: loc.line,
+            column: loc.column,
+            message: `TypeORM builder API detected (${upInfo.paramName}.${methodName}) -- pgfence can only analyze ${upInfo.paramName}.query() raw SQL calls`,
+            unanalyzable: true,
+          });
+          return;
+        }
+
+        // Check for queryRunner.query() calls
+        if (isQueryRunnerQuery(node, queryRunnerNames, managerNames) || isQueryFunctionCall(node, queryFunctionNames)) {
+          const args = node.arguments as TSNode[];
+          if (args.length === 0) return;
+
+          const arg = args[0];
+          const extracted = extractStringLiteral(arg);
+          if (extracted !== null) {
+            queries.push(extracted.value);
+            sourceRanges.push(extracted.range);
+            if (conditionalDepth > 0) {
+              const loc = node.loc?.start ?? { line: 0, column: 0 };
+              warnings.push({
+                filePath,
+                line: loc.line,
+                column: loc.column,
+                message: `Conditional SQL at line ${loc.line} -- statement may or may not execute depending on runtime condition`,
+                unanalyzable: true,
+              });
+            }
+          } else {
+            const loc = arg.loc?.start ?? { line: 0, column: 0 };
+            warnings.push({
+              filePath,
+              line: loc.line,
+              column: loc.column,
+              message: 'Dynamic SQL -- cannot statically analyze queryRunner.query() argument',
+              unanalyzable: true,
+            });
+          }
+        }
+      }
+    },
+    leave(node: TSNode) {
+      if (conditionalTypes.has(node.type)) conditionalDepth--;
+    },
   });
 
-  return { sql: queries.join(';\n'), warnings, autoCommit: upInfo.autoCommit };
+  return { sql: queries.join(';\n'), warnings, autoCommit: upInfo.autoCommit, sourceRanges, statements: queries };
 }
 
 function findUpMethod(ast: TSNode): UpMethodInfo | null {
@@ -82,19 +189,22 @@ function findUpMethod(ast: TSNode): UpMethodInfo | null {
   let classBody: TSNode | null = null;
 
   walkNode(ast, (node: TSNode) => {
-    // Track the class body so we can check for `transaction = false`
-    if (node.type === 'ClassBody') {
-      classBody = node;
-    }
-
     if (body) return;
-    if (
-      node.type === 'MethodDefinition' &&
-      (node.key as TSNode)?.type === 'Identifier' &&
-      ((node.key as TSNode).name as string) === 'up'
-    ) {
-      const method = node.value as TSNode;
+    if (node.type !== 'ClassBody') return;
+
+    const members = node.body as TSNode[] | undefined;
+    for (const member of members ?? []) {
+      if (
+        member.type !== 'MethodDefinition' ||
+        (member.key as TSNode)?.type !== 'Identifier' ||
+        ((member.key as TSNode).name as string) !== 'up'
+      ) {
+        continue;
+      }
+
+      const method = member.value as TSNode;
       body = method;
+      classBody = node;
 
       // Extract the first parameter name (e.g. `qr` from `up(qr: QueryRunner)`)
       const params = method.params as TSNode[] | undefined;
@@ -104,6 +214,7 @@ function findUpMethod(ast: TSNode): UpMethodInfo | null {
           paramName = firstParam.name as string;
         }
       }
+      break;
     }
   });
 
@@ -131,31 +242,128 @@ function findUpMethod(ast: TSNode): UpMethodInfo | null {
   return { body, paramName, autoCommit };
 }
 
-function isQueryRunnerQuery(node: TSNode, paramName: string): boolean {
+function isQueryRunnerQuery(node: TSNode, queryRunnerNames: Set<string>, managerNames: Set<string>): boolean {
   const callee = node.callee as TSNode;
   if (callee?.type !== 'MemberExpression') return false;
   const prop = callee.property as TSNode;
   if (prop?.type !== 'Identifier' || (prop.name as string) !== 'query') return false;
   const obj = callee.object as TSNode;
-  if (obj?.type === 'Identifier' && (obj.name as string) === paramName) return true;
+  // queryRunner.query()
+  if (obj?.type === 'Identifier' && queryRunnerNames.has(obj.name as string)) return true;
+  // manager.query(), where manager aliases queryRunner.manager
+  if (obj?.type === 'Identifier' && managerNames.has(obj.name as string)) return true;
+  // queryRunner.manager.query()
+  if (obj?.type === 'MemberExpression') {
+    const innerObj = obj.object as TSNode;
+    const innerProp = obj.property as TSNode;
+    if (innerObj?.type === 'Identifier' && queryRunnerNames.has(innerObj.name as string) &&
+        innerProp?.type === 'Identifier' && (innerProp.name as string) === 'manager') {
+      return true;
+    }
+  }
   return false;
 }
 
-function extractStringValue(node: TSNode): string | null {
+function isQueryFunctionCall(node: TSNode, queryFunctionNames: Set<string>): boolean {
+  const callee = node.callee as TSNode;
+  return callee?.type === 'Identifier' && queryFunctionNames.has(callee.name as string);
+}
+
+function trackTypeORMAlias(
+  node: TSNode,
+  queryRunnerNames: Set<string>,
+  managerNames: Set<string>,
+  queryFunctionNames: Set<string>,
+): void {
+  const id = node.id as TSNode | undefined;
+  const init = node.init as TSNode | undefined;
+  if (!id || !init) return;
+
+  if (id.type === 'Identifier' && init.type === 'Identifier' && queryRunnerNames.has(init.name as string)) {
+    queryRunnerNames.add(id.name as string);
+    return;
+  }
+
+  if (id.type === 'Identifier' && isManagerMember(init, queryRunnerNames)) {
+    managerNames.add(id.name as string);
+    return;
+  }
+
+  if (id.type === 'Identifier' && isQueryMember(init, queryRunnerNames, managerNames)) {
+    queryFunctionNames.add(id.name as string);
+    return;
+  }
+
+  if (id.type === 'ObjectPattern' && init.type === 'Identifier' && queryRunnerNames.has(init.name as string)) {
+    const properties = id.properties as TSNode[] | undefined;
+    for (const prop of properties ?? []) {
+      if (prop.type !== 'Property') continue;
+      const key = prop.key as TSNode;
+      const value = prop.value as TSNode;
+      if (key?.type === 'Identifier' && key.name === 'query' && value?.type === 'Identifier') {
+        queryFunctionNames.add(value.name as string);
+      }
+      if (key?.type === 'Identifier' && key.name === 'manager' && value?.type === 'Identifier') {
+        managerNames.add(value.name as string);
+      }
+    }
+  }
+
+  if (id.type === 'ObjectPattern' && isManagerMember(init, queryRunnerNames)) {
+    const properties = id.properties as TSNode[] | undefined;
+    for (const prop of properties ?? []) {
+      if (prop.type !== 'Property') continue;
+      const key = prop.key as TSNode;
+      const value = prop.value as TSNode;
+      if (key?.type === 'Identifier' && key.name === 'query' && value?.type === 'Identifier') {
+        queryFunctionNames.add(value.name as string);
+      }
+    }
+  }
+}
+
+function isQueryMember(node: TSNode, queryRunnerNames: Set<string>, managerNames: Set<string>): boolean {
+  if (node.type !== 'MemberExpression') return false;
+  const prop = node.property as TSNode;
+  if (prop?.type !== 'Identifier' || prop.name !== 'query') return false;
+  const obj = node.object as TSNode;
+  if (obj?.type === 'Identifier' && queryRunnerNames.has(obj.name as string)) return true;
+  if (obj?.type === 'Identifier' && managerNames.has(obj.name as string)) return true;
+  return isManagerMember(obj, queryRunnerNames);
+}
+
+function isManagerMember(node: TSNode, queryRunnerNames: Set<string>): boolean {
+  if (node.type !== 'MemberExpression') return false;
+  const prop = node.property as TSNode;
+  if (prop?.type !== 'Identifier' || prop.name !== 'manager') return false;
+  const obj = node.object as TSNode;
+  return obj?.type === 'Identifier' && queryRunnerNames.has(obj.name as string);
+}
+
+function extractStringLiteral(node: TSNode): { value: string; range: { startOffset: number; endOffset: number } } | null {
   if (node.type === 'Literal' && typeof node.value === 'string') {
-    return node.value;
+    return { value: node.value, range: literalContentRange(node) };
   }
   if (node.type === 'TemplateLiteral') {
     const quasis = node.quasis as TSNode[];
     const expressions = node.expressions as TSNode[];
     if (expressions.length === 0) {
-      // No interpolations — safe to extract
-      return quasis.map((q) => (q.value as { cooked: string }).cooked).join('');
+      // No interpolations - safe to extract
+      return {
+        value: quasis.map((q) => (q.value as { cooked: string }).cooked).join(''),
+        range: literalContentRange(node),
+      };
     }
-    // Has interpolations — extract what we can but this is incomplete
+    // Has interpolations - extract what we can but this is incomplete
     return null;
   }
   return null;
+}
+
+function literalContentRange(node: TSNode): { startOffset: number; endOffset: number } {
+  if (!node.range) return { startOffset: 0, endOffset: 0 };
+  const [start, end] = node.range;
+  return { startOffset: start + 1, endOffset: Math.max(start + 1, end - 1) };
 }
 
 function walkNode(node: unknown, visitor: (n: TSNode) => void): void {
@@ -173,4 +381,25 @@ function walkNode(node: unknown, visitor: (n: TSNode) => void): void {
       walkNode(val, visitor);
     }
   }
+}
+
+function walkNodeWithContext(
+  node: unknown,
+  visitor: { enter: (n: TSNode) => void; leave: (n: TSNode) => void },
+): void {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const child of node) walkNodeWithContext(child, visitor);
+    return;
+  }
+  const n = node as TSNode;
+  if (n.type) visitor.enter(n);
+  for (const key of Object.keys(n)) {
+    if (key === 'parent') continue;
+    const val = n[key];
+    if (val && typeof val === 'object') {
+      walkNodeWithContext(val, visitor);
+    }
+  }
+  if (n.type) visitor.leave(n);
 }

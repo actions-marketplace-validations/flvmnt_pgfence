@@ -30,6 +30,13 @@ export function checkCreateIndex(stmt: ParsedStatement): CheckResult[] {
     const tableName = node.relation?.relname ?? null;
     const indexName = node.idxname ?? '<unnamed>';
 
+    // Derive safe SQL from original: insert CONCURRENTLY IF NOT EXISTS
+    const safeSql = stmt.sql.trim().replace(/;?\s*$/, '')
+      .replace(
+        /^CREATE\s+(UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?/i,
+        (_, unique) => `CREATE ${unique ? 'UNIQUE ' : ''}INDEX CONCURRENTLY IF NOT EXISTS `,
+      ) + ';';
+
     results.push({
       statement: stmt.sql,
       statementPreview: makePreview(stmt.sql),
@@ -37,12 +44,12 @@ export function checkCreateIndex(stmt: ParsedStatement): CheckResult[] {
       lockMode: LockMode.SHARE,
       blocks: getBlockedOperations(LockMode.SHARE),
       risk: RiskLevel.MEDIUM,
-      message: `CREATE INDEX "${indexName}" without CONCURRENTLY — acquires SHARE lock, blocking all writes on "${tableName}"`,
+      message: `CREATE INDEX "${indexName}" without CONCURRENTLY: acquires SHARE lock, blocking all writes on "${tableName}"`,
       ruleId: 'create-index-not-concurrent',
       safeRewrite: {
         description: 'Use CREATE INDEX CONCURRENTLY to allow reads and writes during index build.',
         steps: [
-          `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${indexName} ON ${tableName}(...);`,
+          safeSql,
           `-- Note: CONCURRENTLY must run outside a transaction block (disable ORM transaction wrappers)`,
         ],
       },
@@ -68,7 +75,7 @@ export function checkCreateIndex(stmt: ParsedStatement): CheckResult[] {
       lockMode: LockMode.ACCESS_EXCLUSIVE,
       blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
       risk: RiskLevel.MEDIUM,
-      message: `DROP INDEX "${indexName}" without CONCURRENTLY — acquires ACCESS EXCLUSIVE lock`,
+      message: `DROP INDEX "${indexName}" without CONCURRENTLY: acquires ACCESS EXCLUSIVE lock`,
       ruleId: 'drop-index-not-concurrent',
       safeRewrite: {
         description: 'Use DROP INDEX CONCURRENTLY to avoid ACCESS EXCLUSIVE lock',

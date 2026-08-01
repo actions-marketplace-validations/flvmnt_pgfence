@@ -1,5 +1,5 @@
 name: 'pgfence'
-description: 'Postgres migration safety CLI — lock mode analysis, risk scoring, and safe rewrite recipes'
+description: 'Postgres migration safety CLI: lock mode analysis, risk scoring, and safe rewrite recipes'
 author: 'Flavius Munteanu'
 
 branding:
@@ -12,7 +12,7 @@ inputs:
     required: true
     default: 'migrations/*.sql'
   format:
-    description: 'Migration format (auto, sql, typeorm, prisma, knex)'
+    description: 'Migration format (auto, sql, typeorm, prisma, knex, drizzle, sequelize)'
     required: false
     default: 'auto'
   max-risk:
@@ -31,19 +31,40 @@ runs:
   steps:
     - name: Run pgfence
       shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_MAX_RISK: ${{ inputs.max-risk }}
+        INPUT_DB_URL: ${{ inputs.db-url }}
+        INPUT_STATS_FILE: ${{ inputs.stats-file }}
+        PGFENCE_ACTION_PATH: ${{ github.action_path }}
       run: |
-        ARGS="${{ inputs.path }} --ci"
-        if [ "${{ inputs.format }}" != "auto" ]; then
-          ARGS="$ARGS --format ${{ inputs.format }}"
+        shopt -s nullglob
+        FILES=()
+        while IFS= read -r file; do
+          if [ -n "$file" ]; then
+            FILES+=("$file")
+          fi
+        done < <(compgen -G "$INPUT_PATH" || true)
+        if [ "${#FILES[@]}" -eq 0 ] && [ -e "$INPUT_PATH" ]; then
+          FILES=("$INPUT_PATH")
         fi
-        if [ "${{ inputs.max-risk }}" != "medium" ]; then
-          ARGS="$ARGS --max-risk ${{ inputs.max-risk }}"
+        if [ "${#FILES[@]}" -eq 0 ]; then
+          echo "No files matched path: $INPUT_PATH"
+          exit 1
         fi
-        if [ -n "${{ inputs.db-url }}" ]; then
-          ARGS="$ARGS --db-url ${{ inputs.db-url }}"
+
+        ARGS=("--ci" "--max-risk" "$INPUT_MAX_RISK")
+        if [ "$INPUT_FORMAT" != "auto" ]; then
+          ARGS+=("--format" "$INPUT_FORMAT")
         fi
-        if [ -n "${{ inputs.stats-file }}" ]; then
-          ARGS="$ARGS --stats-file ${{ inputs.stats-file }}"
+        if [ -n "$INPUT_DB_URL" ]; then
+          ARGS+=("--db-url" "$INPUT_DB_URL")
         fi
-        
-        npx --yes @flvmnt/pgfence analyze $ARGS
+        if [ -n "$INPUT_STATS_FILE" ]; then
+          ARGS+=("--stats-file" "$INPUT_STATS_FILE")
+        fi
+        ARGS+=("--" "${FILES[@]}")
+
+        PACKAGE_VERSION=$(node -p "require(process.env.PGFENCE_ACTION_PATH + '/package.json').version")
+        npx --yes "@flvmnt/pgfence@$PACKAGE_VERSION" analyze "${ARGS[@]}"

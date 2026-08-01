@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="136" viewBox="0 0 32 34">
+  <defs>
+    <mask id="m">
+      <path d="M16 1.5L3 7v10c0 7.73 5.52 14.42 13 16 7.48-1.58 13-8.27 13-16V7L16 1.5Z" fill="white"/>
+      <rect x="10" y="10" width="2.5" height="14" rx="0.4" fill="black"/>
+      <rect x="14.75" y="10" width="2.5" height="14" rx="0.4" fill="black"/>
+      <rect x="19.5" y="10" width="2.5" height="14" rx="0.4" fill="black"/>
+    </mask>
+  </defs>
+  <path
+    d="M16 1.5L3 7v10c0 7.73 5.52 14.42 13 16 7.48-1.58 13-8.27 13-16V7L16 1.5Z"
+    fill="#FFFFFF"
+    mask="url(#m)"
+  />
+</svg>

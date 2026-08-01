@@ -39,6 +39,10 @@ export interface CheckResult {
   statementPreview: string;
   /** Which table is affected */
   tableName: string | null;
+  /** Schema-qualified table key when known */
+  tableKey?: string;
+  /** Additional table names that participate in locking or risk scoring */
+  affectedTableNames?: string[];
   /** Lock mode this statement acquires */
   lockMode: LockMode;
   /** What operations are blocked while this lock is held */
@@ -66,6 +70,8 @@ export interface PolicyViolation {
   suggestion: string;
   /** Severity */
   severity: 'error' | 'warning';
+  /** Index of the triggering statement (for statement-level policies) */
+  statementIndex?: number;
 }
 
 export interface TableStats {
@@ -80,12 +86,22 @@ export interface ExtractionWarning {
   line?: number;
   column?: number;
   message: string;
+  /** If true, this warning represents a statement that could not be statically analyzed */
+  unanalyzable?: boolean;
 }
 
 export interface ExtractionResult {
   sql: string;
   warnings: ExtractionWarning[];
   autoCommit?: boolean;
+  sourceRanges?: Array<{ startOffset: number; endOffset: number }>;
+  /**
+   * Individual SQL statements before they were joined into `sql`.
+   * ORM extractors populate this so the analyzer can re-parse statements in
+   * isolation when the joined batch fails to parse, preventing one malformed
+   * generated statement from voiding analysis of the whole file.
+   */
+  statements?: string[];
 }
 
 export interface AnalysisResult {
@@ -119,9 +135,106 @@ export interface PgfenceConfig {
   /** Pre-fetched table stats from --stats-file (alternative to dbUrl) */
   tableStats?: TableStats[];
   /** Output format */
-  output: 'cli' | 'json' | 'github' | 'sarif';
+  output: 'cli' | 'json' | 'github' | 'sarif' | 'gitlab';
   /** Migration file format */
   format: 'sql' | 'typeorm' | 'prisma' | 'knex' | 'drizzle' | 'sequelize' | 'auto';
+  /** Maximum lock_timeout value in ms before warning (default: 5000) */
+  maxLockTimeoutMs?: number;
+  /** Maximum statement_timeout value in ms before warning (default: 600000) */
+  maxStatementTimeoutMs?: number;
+  /** Per-rule enable/disable */
+  rules?: RulesConfig;
+  /** Plugin file paths */
+  plugins?: string[];
+  /** Schema snapshot file for definitive type change analysis */
+  snapshotFile?: string;
+  /** Constrained domains declared in the same SQL batch */
+  constrainedDomains?: Set<string>;
+  /** Custom types known from schema snapshots, used to avoid unknown custom-type caveats */
+  knownCustomTypes?: Set<string>;
+  /** How CI treats statements that could not be statically analyzed */
+  unknownHandling?: 'warn' | 'block';
+}
+
+export interface RulesConfig {
+  /** If set, only these rules are enabled (all others disabled) */
+  enable?: string[];
+  /** Rules to disable (applied after enable) */
+  disable?: string[];
+}
+
+// --- Trace Mode Types ---
+
+export type TraceVerification =
+  | 'confirmed'
+  | 'mismatch'
+  | 'trace-only'
+  | 'static-only'
+  | 'error'
+  | 'cascade-error';
+
+export interface TracedLock {
+  schemaName: string;
+  objectName: string;
+  lockMode: LockMode;
+  objectType: string;
+}
+
+export interface TracedObject {
+  schemaName: string;
+  objectName: string;
+  objectType: string;
+}
+
+export interface ColumnChange {
+  tableName: string;
+  columnName: string;
+  changeType: 'added' | 'modified';
+  typeName?: string;
+  notNull?: boolean;
+}
+
+export interface ConstraintChange {
+  tableName: string;
+  constraintName: string;
+  changeType: 'added' | 'modified';
+  constraintType: string;
+  validated: boolean;
+  definition: string;
+}
+
+export interface IndexChange {
+  tableName: string;
+  indexName: string;
+  changeType: 'added' | 'modified';
+  isValid: boolean;
+  isReady: boolean;
+  isPrimary: boolean;
+  isUnique: boolean;
+}
+
+export interface TraceCheckResult extends CheckResult {
+  verification: TraceVerification;
+  tracedLockMode?: LockMode;
+  tracedLocksAll?: TracedLock[];
+  tableRewrite?: boolean;
+  durationMs?: number;
+  newObjects?: TracedObject[];
+  columnChanges?: ColumnChange[];
+  constraintChanges?: ConstraintChange[];
+  indexChanges?: IndexChange[];
+  executionError?: string;
+}
+
+export interface TraceResult extends AnalysisResult {
+  traceChecks: TraceCheckResult[];
+  verified: number;
+  mismatches: number;
+  traceOnly: number;
+  staticOnly: number;
+  errors: number;
+  pgVersion: number;
+  containerLifetimeMs: number;
 }
 
 /**

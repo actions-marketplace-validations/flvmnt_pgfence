@@ -1,30 +1,45 @@
 {
   "name": "@flvmnt/pgfence",
-  "version": "0.1.5",
-  "description": "Postgres migration safety CLI — lock mode analysis, risk scoring, and safe rewrite recipes",
+  "version": "0.6.1",
+  "description": "Postgres migration safety CLI: lock mode analysis, risk scoring, and safe rewrite recipes",
   "type": "module",
+  "packageManager": "pnpm@10.33.0",
   "main": "dist/index.js",
+  "exports": {
+    ".": "./dist/index.js",
+    "./lsp": "./dist/lsp/server.js",
+    "./analyzer": "./dist/analyzer.js",
+    "./types": "./dist/types.js"
+  },
   "bin": {
-    "pgfence": "dist/index.js"
+    "pgfence": "dist/index.js",
+    "pgfence-lsp": "dist/lsp/server.js"
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "build": "tsc",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "pnpm clean && tsc",
+    "prepack": "pnpm build",
     "test": "vitest run tests/",
     "test:watch": "vitest tests/",
     "lint": "eslint src/ tests/",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write .",
-    "prepush": "pnpm typecheck && pnpm lint && pnpm test"
+    "prepush": "./scripts/check-docs-coverage.sh && pnpm typecheck && pnpm build && ./scripts/check-public-boundaries.sh && pnpm lint && pnpm test"
   },
   "files": [
     "dist",
-    "src",
-    "!src/cloud",
-    "!src/agent",
+    "RULES.md",
     "!dist/cloud",
-    "!dist/agent"
+    "!dist/agent",
+    "!dist/**/*.map"
   ],
+  "homepage": "https://pgfence.com",
+  "bugs": "https://github.com/flvmnt/pgfence/issues",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/flvmnt/pgfence.git"
+  },
   "keywords": [
     "postgres",
     "postgresql",
@@ -35,28 +50,44 @@
     "ddl",
     "schema"
   ],
-  "license": "FSL-1.1-MIT",
+  "license": "MIT",
   "engines": {
     "node": ">=20"
   },
   "dependencies": {
     "chalk": "^5.4.0",
     "cli-table3": "^0.6.5",
-    "commander": "^13.0.0",
-    "libpg-query": "^16.0.0",
-    "pg": "^8.13.0"
+    "commander": "^14.0.3",
+    "libpg-query": "^17.7.3",
+    "vscode-languageserver": "^9.0.1",
+    "vscode-languageserver-textdocument": "^1.0.12"
+  },
+  "optionalDependencies": {
+    "@iarna/toml": "^2.2.5",
+    "@typescript-eslint/typescript-estree": "^8.59.4",
+    "pg": "^8.21.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.0.1",
     "@types/node": "^20.0.0",
-    "@types/pg": "^8.11.0",
-    "@typescript-eslint/typescript-estree": "^8.0.0",
+    "@types/pg": "^8.20.0",
     "@vitest/coverage-v8": "^3.2.4",
     "eslint": "^9.0.0",
-    "prettier": "^3.0.0",
-    "tsx": "^4.0.0",
+    "prettier": "^3.8.3",
+    "tsx": "^4.22.3",
     "typescript": "^5.7.0",
-    "typescript-eslint": "^8.56.0",
+    "typescript-eslint": "^8.59.4",
     "vitest": "^3.0.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "brace-expansion": "^2.0.3",
+      "flatted": "^3.4.2",
+      "minimatch": "^9.0.7",
+      "picomatch": "^4.0.4",
+      "rollup": "^4.59.0",
+      "vite": "^7.3.2",
+      "postcss@<8.5.10": ">=8.5.10"
+    }
   }
 }

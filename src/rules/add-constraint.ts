@@ -2,17 +2,25 @@
  * Rule: ADD CONSTRAINT checks
  *
  * Detects:
- * - FOREIGN KEY without NOT VALID (ACCESS EXCLUSIVE on both tables)
+ * - FOREIGN KEY without NOT VALID (SHARE ROW EXCLUSIVE on both tables)
  * - CHECK constraint without NOT VALID (ACCESS EXCLUSIVE + scan)
  * - UNIQUE constraint (ACCESS EXCLUSIVE, full table scan)
  * - PRIMARY KEY without USING INDEX (ACCESS EXCLUSIVE, full table scan)
  * - EXCLUDE constraint (ACCESS EXCLUSIVE)
+ * - Inline CREATE TABLE EXCLUDE constraint (SHARE ROW EXCLUSIVE during table creation)
+ * - UNIQUE/PRIMARY KEY USING INDEX (brief ACCESS EXCLUSIVE, instant metadata change)
+ * - ALTER DOMAIN ADD CONSTRAINT (blocks all queries using the domain)
+ * - CREATE DOMAIN WITH CONSTRAINT (poor migration support)
+ *
+ * PostgreSQL's AlterTableGetLockLevel() returns AccessExclusiveLock for
+ * CHECK, UNIQUE, PRIMARY, EXCLUDE, and USING INDEX constraint adds.
+ * FOREIGN KEY is the exception: ShareRowExclusiveLock on both tables.
  *
  * Detection key from AST probe:
- * - skip_validation === true → NOT VALID was used (safe)
- * - skip_validation absent → validated immediately (dangerous)
+ * - skip_validation === true -> NOT VALID was used (validation deferred)
+ * - skip_validation absent -> validated immediately (dangerous)
  *
- * AT_ValidateConstraint → SHARE UPDATE EXCLUSIVE (non-blocking scan), LOW risk
+ * AT_ValidateConstraint -> SHARE UPDATE EXCLUSIVE (non-blocking scan), LOW risk
  */
 
 import type { ParsedStatement } from '../parser.js';
@@ -26,9 +34,13 @@ interface ConstraintDef {
   indexname?: string;
   skip_validation?: boolean;
   initially_valid?: boolean;
-  pktable?: { relname: string };
+  pktable?: { schemaname?: string; relname: string };
   fk_attrs?: Array<{ String: { sval: string } }>;
   keys?: Array<{ String: { sval: string } }>;
+}
+
+interface CreateTableConstraint {
+  Constraint?: ConstraintDef;
 }
 
 interface AlterTableCmd {
@@ -40,6 +52,31 @@ interface AlterTableCmd {
     };
     behavior: string;
   };
+}
+
+function quoteIdentifier(identifier: string): string {
+  return `"${identifier.replace(/"/g, '""')}"`;
+}
+
+function sanitizeIdentifierFragment(fragment: string): string {
+  const cleaned = fragment.trim().replace(/[^a-zA-Z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
+  return cleaned || 'fk';
+}
+
+function tableKeyOf(table?: { schemaname?: string; relname?: string }): string | null {
+  if (!table?.relname) return null;
+  return table.schemaname ? `${table.schemaname}.${table.relname}` : table.relname;
+}
+
+function presentTableNames(names: Array<string | null | undefined>): string[] {
+  return names.filter((name): name is string => Boolean(name && !name.startsWith('<')));
+}
+
+function buildIndexColumnsSql(columns: string): string {
+  return columns
+    .split(',')
+    .map((column) => quoteIdentifier(column.trim()))
+    .join(', ');
 }
 
 export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
@@ -65,7 +102,7 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
         lockMode: LockMode.SHARE_UPDATE_EXCLUSIVE,
         blocks: getBlockedOperations(LockMode.SHARE_UPDATE_EXCLUSIVE),
         risk: RiskLevel.LOW,
-        message: `VALIDATE CONSTRAINT "${c.name}" — non-blocking scan under SHARE UPDATE EXCLUSIVE lock`,
+        message: `VALIDATE CONSTRAINT "${c.name}": non-blocking scan under SHARE UPDATE EXCLUSIVE lock`,
         ruleId: 'validate-constraint',
       });
       continue;
@@ -79,23 +116,63 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
 
     switch (constraint.contype) {
       case 'CONSTR_FOREIGN': {
-        if (constraint.skip_validation === true) continue; // NOT VALID → safe
-        const refTable = constraint.pktable?.relname ?? '<unknown>';
+        const refTable = tableKeyOf(constraint.pktable) ?? '<unknown>';
+        const affectedTableNames = presentTableNames([tableName, refTable]);
+        const fkCols = (constraint.fk_attrs ?? []).map((a: { String: { sval: string } }) => a.String?.sval ?? '?').join(', ');
+        const safeTableName = tableName ? quoteIdentifier(tableName) : null;
+        const safeFkCols = fkCols ? buildIndexColumnsSql(fkCols) : null;
+        const safeIndexName = `idx_${sanitizeIdentifierFragment(tableName ?? 'tbl')}_${sanitizeIdentifierFragment(fkCols || 'fk_col')}`;
+
+        // Always fire: missing index advisory regardless of NOT VALID.
+        // Without an index on the FK columns, deletes/updates on the referenced table
+        // cause a full sequential scan of the referencing table.
         results.push({
           statement: stmt.sql,
           statementPreview: makePreview(stmt.sql),
           tableName,
-          lockMode: LockMode.ACCESS_EXCLUSIVE,
-          blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+          affectedTableNames,
+          lockMode: LockMode.SHARE_ROW_EXCLUSIVE,
+          blocks: getBlockedOperations(LockMode.SHARE_ROW_EXCLUSIVE),
+          risk: RiskLevel.LOW,
+          message: `ADD FOREIGN KEY "${conName}" on (${fkCols || '<columns>'}): consider adding an index on the referencing columns to avoid sequential scans during CASCADE and DELETE operations on "${refTable}"`,
+          ruleId: 'fk-missing-index',
+          ...(safeTableName && safeFkCols ? {
+            safeRewrite: {
+              description: 'Create a covering index on the FK columns before adding the constraint',
+              steps: [
+                `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${quoteIdentifier(safeIndexName)} ON ${safeTableName} (${safeFkCols});`,
+                `-- Run CONCURRENTLY outside a transaction (cannot be used inside BEGIN/COMMIT).`,
+              ],
+            },
+          } : {
+            safeRewrite: {
+              description: 'Create a covering index on the FK columns before adding the constraint',
+              steps: [
+                `-- Create an index on the FK columns before adding the constraint.`,
+                `-- Run CREATE INDEX CONCURRENTLY outside a transaction.`,
+              ],
+            },
+          }),
+        });
+
+        if (constraint.skip_validation === true) break; // NOT VALID: only index advisory fires
+
+        results.push({
+          statement: stmt.sql,
+          statementPreview: makePreview(stmt.sql),
+          tableName,
+          affectedTableNames,
+          lockMode: LockMode.SHARE_ROW_EXCLUSIVE,
+          blocks: getBlockedOperations(LockMode.SHARE_ROW_EXCLUSIVE),
           risk: RiskLevel.HIGH,
-          message: `ADD FOREIGN KEY "${conName}" without NOT VALID — acquires ACCESS EXCLUSIVE lock on "${tableName}" and SHARE lock on "${refTable}"`,
+          message: `ADD FOREIGN KEY "${conName}" without NOT VALID: acquires SHARE ROW EXCLUSIVE lock on "${tableName}" and "${refTable}", blocks writes on both tables`,
           ruleId: 'add-constraint-fk-no-not-valid',
           safeRewrite: {
             description: 'Add FK with NOT VALID, then validate separately',
             steps: [
               `ALTER TABLE ${tableName} ADD CONSTRAINT ${conName} FOREIGN KEY (...) REFERENCES ${refTable}(...) NOT VALID;`,
               `ALTER TABLE ${tableName} VALIDATE CONSTRAINT ${conName};`,
-              `-- Note: VALIDATE CONSTRAINT may take a long time, but it only requires a SHARE UPDATE EXCLUSIVE lock which does not block normal reads or writes.`,
+              `-- Note: VALIDATE CONSTRAINT may take a long time, but it only requires a SHARE UPDATE EXCLUSIVE lock which allows concurrent reads and writes (SELECT, INSERT, UPDATE, DELETE) but blocks other schema changes.`,
             ],
           },
         });
@@ -103,7 +180,19 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
       }
 
       case 'CONSTR_CHECK': {
-        if (constraint.skip_validation === true) continue; // NOT VALID → safe
+        if (constraint.skip_validation === true) {
+          results.push({
+            statement: stmt.sql,
+            statementPreview: makePreview(stmt.sql),
+            tableName,
+            lockMode: LockMode.ACCESS_EXCLUSIVE,
+            blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+            risk: RiskLevel.LOW,
+            message: `ADD CHECK "${conName}" NOT VALID: brief ACCESS EXCLUSIVE metadata operation, validation is deferred`,
+            ruleId: 'add-constraint-check-not-valid',
+          });
+          break;
+        }
         results.push({
           statement: stmt.sql,
           statementPreview: makePreview(stmt.sql),
@@ -111,7 +200,7 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
           lockMode: LockMode.ACCESS_EXCLUSIVE,
           blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
           risk: RiskLevel.MEDIUM,
-          message: `ADD CHECK "${conName}" without NOT VALID — acquires ACCESS EXCLUSIVE lock and scans entire table`,
+          message: `ADD CHECK "${conName}" without NOT VALID: acquires ACCESS EXCLUSIVE lock and scans entire table, blocking reads and writes`,
           ruleId: 'add-constraint-check-no-not-valid',
           safeRewrite: {
             description: 'Add CHECK with NOT VALID, then validate separately',
@@ -133,7 +222,7 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
             lockMode: LockMode.ACCESS_EXCLUSIVE,
             blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
             risk: RiskLevel.LOW,
-            message: `ADD UNIQUE "${conName}" USING INDEX "${constraint.indexname}" — instant metadata operation, index already built`,
+            message: `ADD UNIQUE "${conName}" USING INDEX "${constraint.indexname}": brief ACCESS EXCLUSIVE metadata operation, index already built`,
             ruleId: 'add-constraint-unique-using-index',
           });
         } else {
@@ -144,7 +233,7 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
             lockMode: LockMode.ACCESS_EXCLUSIVE,
             blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
             risk: RiskLevel.HIGH,
-            message: `ADD UNIQUE "${conName}" — acquires ACCESS EXCLUSIVE lock with full table scan`,
+            message: `ADD UNIQUE "${conName}": acquires ACCESS EXCLUSIVE lock with full table scan, blocking reads and writes`,
             ruleId: 'add-constraint-unique',
             safeRewrite: {
               description: 'Create unique index concurrently, then add constraint using the index',
@@ -166,9 +255,16 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
             tableName,
             lockMode: LockMode.ACCESS_EXCLUSIVE,
             blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
-            risk: RiskLevel.LOW,
-            message: `ADD PRIMARY KEY "${conName}" USING INDEX "${constraint.indexname}" — instant metadata operation, index already built`,
+            risk: RiskLevel.MEDIUM,
+            message: `ADD PRIMARY KEY "${conName}" USING INDEX "${constraint.indexname}": may need to set indexed columns NOT NULL, which can scan the table if nullability is not already proven`,
             ruleId: 'add-pk-using-index',
+            safeRewrite: {
+              description: 'Prove indexed columns are NOT NULL before attaching the primary key',
+              steps: [
+                `-- Ensure every indexed column is already NOT NULL or validated by a prior constraint.`,
+                `ALTER TABLE ${tableName} ADD CONSTRAINT ${conName} PRIMARY KEY USING INDEX ${constraint.indexname};`,
+              ],
+            },
           });
         } else {
           results.push({
@@ -178,7 +274,7 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
             lockMode: LockMode.ACCESS_EXCLUSIVE,
             blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
             risk: RiskLevel.HIGH,
-            message: `ADD PRIMARY KEY "${conName}" without USING INDEX — acquires ACCESS EXCLUSIVE lock with full table scan`,
+            message: `ADD PRIMARY KEY "${conName}" without USING INDEX: acquires ACCESS EXCLUSIVE lock with full table scan, blocking reads and writes`,
             ruleId: 'add-pk-without-using-index',
             safeRewrite: {
               description: 'Create unique index concurrently, then add primary key using the index',
@@ -200,7 +296,7 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
           lockMode: LockMode.ACCESS_EXCLUSIVE,
           blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
           risk: RiskLevel.HIGH,
-          message: `ADD EXCLUDE "${conName}" — acquires ACCESS EXCLUSIVE lock`,
+          message: `ADD EXCLUDE "${conName}": acquires ACCESS EXCLUSIVE lock, blocking reads and writes`,
           ruleId: 'add-constraint-exclude',
           safeRewrite: {
             description: 'No concurrent alternative exists for EXCLUDE constraints. Minimize lock duration.',
@@ -215,6 +311,106 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
         });
         break;
       }
+
+      default: {
+        results.push({
+          statement: stmt.sql,
+          statementPreview: makePreview(stmt.sql),
+          tableName,
+          lockMode: LockMode.ACCESS_EXCLUSIVE,
+          blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+          risk: RiskLevel.MEDIUM,
+          message: `ADD CONSTRAINT "${conName}" with unrecognized type "${constraint.contype}": pgfence cannot determine the exact risk, assuming ACCESS EXCLUSIVE`,
+          ruleId: 'add-constraint-unknown-type',
+        });
+        break;
+      }
+    }
+  }
+
+  return results;
+}
+
+export function checkCreateTableConstraints(stmt: ParsedStatement): CheckResult[] {
+  if (stmt.nodeType !== 'CreateStmt') return [];
+
+  const node = stmt.node as {
+    relation?: { relname?: string };
+    tableElts?: Array<CreateTableConstraint | unknown>;
+  };
+
+  const tableName = node.relation?.relname ?? null;
+  const results: CheckResult[] = [];
+
+  for (const elt of node.tableElts ?? []) {
+    if (!elt || typeof elt !== 'object') continue;
+    const constraint = (elt as CreateTableConstraint).Constraint;
+    if (!constraint || constraint.contype !== 'CONSTR_EXCLUSION') continue;
+
+    const conName = constraint.conname ?? '<unnamed>';
+    results.push({
+      statement: stmt.sql,
+      statementPreview: makePreview(stmt.sql),
+      tableName,
+      lockMode: LockMode.SHARE_ROW_EXCLUSIVE,
+      blocks: getBlockedOperations(LockMode.SHARE_ROW_EXCLUSIVE),
+      risk: RiskLevel.LOW,
+      message: `CREATE TABLE "${tableName}" with inline EXCLUDE constraint "${conName}": builds the exclusion constraint during table creation`,
+      ruleId: 'create-table-exclude-constraint',
+      appliesToNewTables: true,
+    });
+  }
+
+  return results;
+}
+
+/**
+ * Detect ALTER DOMAIN ADD CONSTRAINT and CREATE DOMAIN with constraints.
+ * Domains with constraints have poor support for online migrations.
+ */
+export function checkDomainConstraint(stmt: ParsedStatement): CheckResult[] {
+  const results: CheckResult[] = [];
+
+  if (stmt.nodeType === 'AlterDomainStmt') {
+    const node = stmt.node as {
+      typeName?: Array<{ String: { sval: string } }>;
+      subtype: string;
+    };
+    if (node.subtype === 'C') {
+      // 'C' = ADD CONSTRAINT in AlterDomainStmt subtype enum
+      const domainName = node.typeName?.[node.typeName.length - 1]?.String?.sval ?? '<unknown>';
+      results.push({
+        statement: stmt.sql,
+        statementPreview: makePreview(stmt.sql),
+        tableName: null,
+        lockMode: LockMode.SHARE,
+        blocks: getBlockedOperations(LockMode.SHARE),
+        risk: RiskLevel.HIGH,
+        message: `ALTER DOMAIN "${domainName}" ADD CONSTRAINT: validates against all columns using this domain, blocking writes on those tables. Domains with constraints have poor support for online migrations`,
+        ruleId: 'ban-alter-domain-add-constraint',
+        appliesToNewTables: true,
+      });
+    }
+  }
+
+  if (stmt.nodeType === 'CreateDomainStmt') {
+    const node = stmt.node as {
+      domainname?: Array<{ String: { sval: string } }>;
+      constraints?: Array<unknown>;
+    };
+    if (node.constraints && node.constraints.length > 0) {
+      const domainName = node.domainname?.[node.domainname.length - 1]?.String?.sval ?? '<unknown>';
+      results.push({
+        statement: stmt.sql,
+        statementPreview: makePreview(stmt.sql),
+        tableName: null,
+        lockMode: LockMode.ACCESS_SHARE,
+        blocks: getBlockedOperations(LockMode.ACCESS_SHARE),
+        risk: RiskLevel.LOW,
+        message: `CREATE DOMAIN "${domainName}" with constraints: domains with constraints have poor support for online migrations. Use table-level CHECK constraints instead`,
+        ruleId: 'ban-create-domain-with-constraint',
+        appliesToNewTables: true,
+      });
     }
   }
 

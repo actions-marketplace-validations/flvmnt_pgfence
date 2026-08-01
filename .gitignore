@@ -33,7 +33,11 @@ coverage/
 
 # pgfence specific
 press-releases/
+blog/
 website/
+docs/
 src/cloud/
 src/agent/
 tests/cloud/
+tests/agent/
+packages/vscode-pgfence/

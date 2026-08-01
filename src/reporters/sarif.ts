@@ -1,5 +1,5 @@
 /**
- * SARIF 2.1.0 reporter — consumed by GitHub Code Scanning.
+ * SARIF 2.1.0 reporter: consumed by GitHub Code Scanning.
  *
  * Upload the output with actions/upload-sarif in your CI workflow to get
  * pgfence findings as inline annotations on pull requests.
@@ -9,10 +9,15 @@
 
 import type { AnalysisResult } from '../types.js';
 import { RiskLevel } from '../types.js';
+import { summarizeCoverage } from './coverage.js';
 
 interface SarifLocation {
   physicalLocation: {
     artifactLocation: { uri: string; uriBaseId?: string };
+    region?: {
+      startLine: number;
+      startColumn?: number;
+    };
   };
 }
 
@@ -103,6 +108,42 @@ function toSarifResults(
     });
   }
 
+  for (const warning of result.extractionWarnings ?? []) {
+    const warningRuleId = 'pgfence-extraction-warning';
+    if (!rules.has(warningRuleId)) {
+      rules.set(warningRuleId, {
+        id: warningRuleId,
+        name: 'PgfenceExtractionWarning',
+        shortDescription: { text: 'SQL extraction warning' },
+        helpUri: 'https://pgfence.com/docs/checks/unknowns',
+        properties: { tags: ['postgres', 'migration', 'coverage'] },
+      });
+    }
+
+    const messageText = warning.unanalyzable
+      ? `${warning.message} Statement could not be statically analyzed.`
+      : warning.message;
+    const location: SarifLocation = {
+      physicalLocation: {
+        artifactLocation: { uri, uriBaseId: '%SRCROOT%' },
+      },
+    };
+
+    if (warning.line != null) {
+      location.physicalLocation.region = {
+        startLine: warning.line,
+        startColumn: warning.column != null ? warning.column + 1 : undefined,
+      };
+    }
+
+    sarifResults.push({
+      ruleId: warningRuleId,
+      level: warning.unanalyzable ? 'warning' : 'note',
+      message: { text: messageText },
+      locations: [location],
+    });
+  }
+
   return sarifResults;
 }
 
@@ -113,6 +154,7 @@ export function reportSARIF(results: AnalysisResult[]): string {
   for (const result of results) {
     sarifResults.push(...toSarifResults(result, rules));
   }
+  const coverage = summarizeCoverage(results);
 
   const sarif = {
     $schema: 'https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json',
@@ -127,6 +169,15 @@ export function reportSARIF(results: AnalysisResult[]): string {
           },
         },
         results: sarifResults,
+        properties: {
+          coverageSummary: {
+            totalStatements: coverage.totalStatements,
+            analyzedStatements: coverage.analyzedStatements,
+            dynamicStatements: coverage.unanalyzableStatements,
+            dynamicStatementLines: coverage.unanalyzableLines,
+            coveragePercent: coverage.coveragePercent,
+          },
+        },
       },
     ],
   };

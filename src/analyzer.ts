@@ -1,5 +1,5 @@
 /**
- * Core analyzer — maps parsed SQL statements to lock modes and risk levels.
+ * Core analyzer: maps parsed SQL statements to lock modes and risk levels.
  *
  * Pipeline per file:
  * 1. Select extractor by config.format (or auto-detect)
@@ -11,31 +11,44 @@
  * 7. Compute maxRisk
  */
 
-import { readFile } from 'node:fs/promises';
 import { parseSQL } from './parser.js';
 import type { ParsedStatement } from './parser.js';
 import { checkAddColumn } from './rules/add-column.js';
 import { checkCreateIndex } from './rules/create-index.js';
 import { checkAlterColumn } from './rules/alter-column.js';
-import { checkAddConstraint } from './rules/add-constraint.js';
+import { checkAddConstraint, checkCreateTableConstraints, checkDomainConstraint } from './rules/add-constraint.js';
 import { checkDestructive } from './rules/destructive.js';
 import { checkRenameColumn } from './rules/rename-column.js';
 import { checkBestPractices } from './rules/best-practices.js';
 import { checkPreferRobustStmts } from './rules/prefer-robust-stmts.js';
+import { checkAlterEnum } from './rules/alter-enum.js';
+import { checkReindex } from './rules/reindex.js';
+import { checkRefreshMatView } from './rules/refresh-matview.js';
+import { checkTrigger } from './rules/trigger.js';
+import { checkPartition } from './rules/partition.js';
+import { checkProdFootguns } from './rules/prod-footguns.js';
 import { checkPolicies } from './rules/policy.js';
 import { fetchTableStats } from './db-stats.js';
-import { getCloudHooks } from './cloud-hooks.js';
+import { getAnalysisHooks } from './analysis-hooks.js';
+import { getStatementTableKey } from './table-ref.js';
+import { loadSnapshot, loadSnapshotFile } from './schema-snapshot.js';
+import { loadPlugins, runPluginRules, runPluginPolicies } from './plugins.js';
+import type { LoadedPlugins } from './plugins.js';
+import type { SchemaLookup } from './schema-snapshot.js';
+import { readTextMigrationFile } from './extractors/file-guards.js';
 import type {
   AnalysisResult,
   CheckResult,
   ExtractionResult,
   PgfenceConfig,
+  PolicyViolation,
   RiskLevel as RiskLevelType,
+  RulesConfig,
   TableStats,
 } from './types.js';
 import { RiskLevel } from './types.js';
 
-// Risk levels ordered for comparison — exported for CLI exit code logic
+// Risk levels ordered for comparison, exported for CLI exit code logic
 export const RISK_ORDER: RiskLevelType[] = [
   RiskLevel.SAFE,
   RiskLevel.LOW,
@@ -57,6 +70,10 @@ function maxRiskLevel(a: RiskLevelType, b: RiskLevelType): RiskLevelType {
  * Exported for testing.
  */
 export function adjustRisk(baseRisk: RiskLevelType, rowCount: number): RiskLevelType {
+  // Defensive: a non-finite or negative row count carries no size signal, so do
+  // not escalate (and never silently misbehave on NaN, where every comparison
+  // below is false). The stats-file loader rejects such rows up front.
+  if (!Number.isFinite(rowCount) || rowCount < 0) return baseRisk;
   if (rowCount >= 10_000_000) return RiskLevel.CRITICAL;
 
   let bump = 0;
@@ -70,6 +87,47 @@ export function adjustRisk(baseRisk: RiskLevelType, rowCount: number): RiskLevel
   return RISK_ORDER[newIdx];
 }
 
+export async function parseExtractedStatements(
+  extraction: ExtractionResult,
+  filePath: string,
+): Promise<ParsedStatement[]> {
+  const stmts: ParsedStatement[] = [];
+  if (!extraction.sql.trim()) return stmts;
+
+  try {
+    return await parseSQL(extraction.sql);
+  } catch (err) {
+    if (extraction.statements && extraction.statements.length > 1) {
+      for (const piece of extraction.statements) {
+        if (!piece.trim()) continue;
+        try {
+          stmts.push(...(await parseSQL(piece)));
+        } catch (pieceErr) {
+          const message = pieceErr instanceof Error ? pieceErr.message : String(pieceErr);
+          extraction.warnings.push({
+            message: `SQL parse error: ${message}, this statement could not be analyzed`,
+            filePath,
+            line: 1,
+            column: 1,
+            unanalyzable: true,
+          });
+        }
+      }
+      return stmts;
+    }
+
+    const message = err instanceof Error ? err.message : String(err);
+    extraction.warnings.push({
+      message: `SQL parse error: ${message}, this file could not be analyzed`,
+      filePath,
+      line: 1,
+      column: 1,
+      unanalyzable: true,
+    });
+    return stmts;
+  }
+}
+
 /**
  * Analyze migration files and return results.
  */
@@ -77,13 +135,20 @@ export async function analyze(
   filePaths: string[],
   config: PgfenceConfig,
 ): Promise<AnalysisResult[]> {
-  const hooks = await getCloudHooks();
+  const hooks = await getAnalysisHooks();
   if (hooks.onAnalysisStart) {
     await hooks.onAnalysisStart(filePaths, config);
   }
 
+  // Gap 14: Load plugins once
+  let plugins: LoadedPlugins = { rules: [], policies: [] };
+  if (config.plugins && config.plugins.length > 0) {
+    plugins = await loadPlugins(config.plugins);
+  }
+
   // Fetch DB stats once if needed (--db-url takes precedence, then --stats-file)
   let tableStatsMap: Map<string, TableStats> | null = null;
+  let ambiguousTableStats = new Set<string>();
   let allTableStats: TableStats[] | undefined;
   const rawStats = config.dbUrl
     ? await fetchTableStats(config.dbUrl)
@@ -91,82 +156,164 @@ export async function analyze(
   if (rawStats) {
     allTableStats = rawStats;
     tableStatsMap = new Map();
+    const unqualifiedCounts = new Map<string, number>();
     for (const s of rawStats) {
-      // Normalize to lowercase — Postgres identifiers are case-insensitive unless quoted
       const lower = s.tableName.toLowerCase();
-      tableStatsMap.set(lower, s);
+      unqualifiedCounts.set(lower, (unqualifiedCounts.get(lower) ?? 0) + 1);
+    }
+    ambiguousTableStats = new Set(
+      [...unqualifiedCounts.entries()]
+        .filter(([, count]) => count > 1)
+        .map(([table]) => table),
+    );
+    for (const s of rawStats) {
+      const lower = s.tableName.toLowerCase();
       tableStatsMap.set(`${s.schemaName.toLowerCase()}.${lower}`, s);
+      if (!ambiguousTableStats.has(lower)) {
+        tableStatsMap.set(lower, s);
+      }
     }
   }
 
+  const schemaLookupPromise: Promise<SchemaLookup | undefined> = config.snapshotFile
+    ? loadSnapshotFile(config.snapshotFile).then((snapshot) => loadSnapshot(snapshot))
+    : Promise.resolve(undefined);
+  const schemaLookup = await schemaLookupPromise;
+  const snapshotDomainInfo = schemaLookup ? collectSnapshotDomainInfo(schemaLookup) : null;
+
   const results: AnalysisResult[] = [];
 
+  // Gap 8: Cross-file migration state - track tables created across files
+  // so that operations on newly-created tables in later files are suppressed.
+  const crossFileCreatedTables = new Set<string>();
+  const crossFileWrittenTables = new Set<string>();
+
   for (const filePath of filePaths) {
+    // A file that cannot be READ is a hard error (the caller passed a bad path)
+    // and intentionally rejects. A SOURCE parse error inside an ORM extractor is
+    // handled per-file (surfaced as an unanalyzable warning) by the extractor
+    // itself, so one malformed .ts/.js migration cannot abort the whole batch.
     const extraction = await extractSQL(filePath, config);
-    const stmts = extraction.sql.trim()
-      ? await parseSQL(extraction.sql)
-      : [];
+    const stmts = await parseExtractedStatements(extraction, filePath);
+    const constrainedDomains = collectConstrainedDomains(stmts);
+    for (const domain of snapshotDomainInfo?.constrainedDomains ?? []) {
+      constrainedDomains.add(domain);
+    }
+    const knownCustomTypes = snapshotDomainInfo?.knownCustomTypes;
+    const ruleConfig: PgfenceConfig = (constrainedDomains.size > 0 || knownCustomTypes)
+      ? { ...config, constrainedDomains, knownCustomTypes }
+      : config;
+    let unanalyzableParsedStatementCount = 0;
 
     // Track tables created in this migration for visibility logic (Eugene's pattern).
     // Operations on newly-created tables don't need safety warnings since
     // the table has no existing data or concurrent readers.
-    const createdTables = new Set<string>();
-    for (const stmt of stmts) {
-      if (stmt.nodeType === 'CreateStmt') {
-        const createNode = stmt.node as { relation?: { relname?: string } };
-        if (createNode.relation?.relname) {
-          createdTables.add(createNode.relation.relname.toLowerCase());
-        }
-      }
-    }
+    // Gap 8: merge cross-file created tables from earlier files in the batch.
+    const createdTables = new Set<string>(crossFileCreatedTables);
+    const writtenTables = new Set<string>(crossFileWrittenTables);
 
     // Apply statement-level rules (respecting inline ignore directives + visibility logic)
     const checks: CheckResult[] = [];
     for (const stmt of stmts) {
-      // Flag DO blocks and procedures as unanalyzable for coverage stats
-      if (stmt.nodeType === 'DoStmt' || stmt.nodeType === 'CreateFunctionStmt') {
-        extraction.warnings.push({
-          message: `Unanalyzable dynamic SQL block detected — manual review required`,
-          filePath,
-          line: 1,
-          column: 1,
-        });
+      const stmtTableKey = getStatementTableKey(stmt);
+      if (stmt.nodeType === 'CreateStmt' && stmtTableKey) {
+        createdTables.add(stmtTableKey);
+        crossFileCreatedTables.add(stmtTableKey);
+      }
+      if (stmtTableKey && isDataModifyingStatement(stmt)) {
+        writtenTables.add(stmtTableKey);
+        crossFileWrittenTables.add(stmtTableKey);
       }
 
-      const rawChecks = applyRules(stmt, config);
+      // Flag DO blocks, functions, and procedures as unanalyzable for coverage stats
+      if (stmt.nodeType === 'DoStmt' || stmt.nodeType === 'CreateFunctionStmt' || stmt.nodeType === 'CreateProcedureStmt') {
+        // Compute actual line from statement offset in extracted SQL
+        const prefix = extraction.sql.slice(0, stmt.startOffset);
+        const lineNum = prefix.split('\n').length;
+        const lastNl = prefix.lastIndexOf('\n');
+        const colNum = stmt.startOffset - lastNl;
+        extraction.warnings.push({
+          message: `Unanalyzable dynamic SQL block detected, manual review required`,
+          filePath,
+          line: lineNum,
+          column: colNum,
+          unanalyzable: true,
+        });
+        unanalyzableParsedStatementCount++;
+        continue;
+      }
+
+      const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup);
+      // Gap 14: Run plugin rules alongside built-in rules
+      if (plugins.rules.length > 0) {
+        builtInChecks.push(...runPluginRules(plugins.rules, stmt, config, extraction.warnings, filePath));
+      }
+      const rawChecks = filterByRulesConfig(builtInChecks, config.rules);
       for (const check of rawChecks) {
         // Filter: inline ignore directives
         // '*' = suppress all (bare -- pgfence-ignore), or match specific ruleId
         if (stmt.ignoredRules?.includes('*') || stmt.ignoredRules?.includes(check.ruleId)) continue;
-        // Filter: visibility logic — skip warnings for tables created in this migration
+        // Filter: visibility logic - skip warnings for tables created in this migration
         // (but best-practice checks with appliesToNewTables still fire)
-        if (check.tableName && createdTables.has(check.tableName.toLowerCase()) && !check.appliesToNewTables) continue;
+        if (stmtTableKey && createdTables.has(stmtTableKey) && !writtenTables.has(stmtTableKey) && !check.appliesToNewTables) continue;
+        if (stmtTableKey && check.tableName) {
+          const checkTable = check.tableName.toLowerCase();
+          if (stmtTableKey === checkTable || stmtTableKey.endsWith(`.${checkTable}`)) {
+            check.tableKey = stmtTableKey;
+          }
+        }
         checks.push(check);
       }
     }
 
     // Apply policy checks
-    const policyViolations = checkPolicies(stmts, config, {
-      autoCommit: extraction.autoCommit,
-    });
+    let policyViolations: PolicyViolation[] = [];
+    if (stmts.length > 0) {
+      const accessExclusiveStatements = new Set(
+        checks
+          .filter((check) => check.lockMode === 'ACCESS EXCLUSIVE')
+          .map((check) => check.statement),
+      );
+      const builtInPolicies = checkPolicies(stmts, config, {
+        autoCommit: extraction.autoCommit,
+        accessExclusiveStatements,
+      });
+      // Gap 14: Run plugin policies alongside built-in policies
+      if (plugins.policies.length > 0) {
+        builtInPolicies.push(...runPluginPolicies(plugins.policies, stmts, config, extraction.warnings, filePath));
+      }
+      policyViolations = filterByRulesConfig(builtInPolicies, config.rules);
+    }
 
     // Adjust risk if DB stats available
     if (tableStatsMap) {
       for (const check of checks) {
-        if (check.tableName) {
-          const stats = tableStatsMap.get(check.tableName.toLowerCase());
+        const statsKeys = new Set<string>();
+        const primaryStatsKey = check.tableKey ?? check.tableName?.toLowerCase();
+        if (primaryStatsKey) statsKeys.add(primaryStatsKey);
+        for (const tableName of check.affectedTableNames ?? []) {
+          statsKeys.add(tableName.toLowerCase());
+        }
+        let adjustedRisk: RiskLevelType | undefined;
+        for (const statsKey of statsKeys) {
+          const stats = tableStatsMap.get(statsKey);
           if (stats) {
-            check.adjustedRisk = adjustRisk(check.risk, stats.rowCount);
+            adjustedRisk = maxRiskLevel(adjustedRisk ?? check.risk, adjustRisk(check.risk, stats.rowCount));
           }
         }
+        if (adjustedRisk) check.adjustedRisk = adjustedRisk;
       }
     }
 
-    // Compute max risk (use adjustedRisk when available)
+    // Compute max risk (use adjustedRisk when available, include policy violations)
     let maxRisk: RiskLevelType = RiskLevel.SAFE;
     for (const check of checks) {
       const effective = check.adjustedRisk ?? check.risk;
       maxRisk = maxRiskLevel(maxRisk, effective);
+    }
+    for (const v of policyViolations) {
+      if (v.severity === 'error') maxRisk = maxRiskLevel(maxRisk, RiskLevel.HIGH);
+      else if (v.severity === 'warning') maxRisk = maxRiskLevel(maxRisk, RiskLevel.MEDIUM);
     }
 
     results.push({
@@ -174,7 +321,7 @@ export async function analyze(
       checks,
       policyViolations,
       maxRisk,
-      statementCount: stmts.length,
+      statementCount: Math.max(0, stmts.length - unanalyzableParsedStatementCount),
       extractionWarnings: extraction.warnings.length > 0 ? extraction.warnings : undefined,
       tableStats: allTableStats,
     });
@@ -187,17 +334,105 @@ export async function analyze(
   return results;
 }
 
-function applyRules(stmt: ParsedStatement, config: PgfenceConfig): CheckResult[] {
+function collectConstrainedDomains(stmts: ParsedStatement[]): Set<string> {
+  const domains = new Set<string>();
+  for (const stmt of stmts) {
+    if (stmt.nodeType !== 'CreateDomainStmt') continue;
+    const node = stmt.node as {
+      domainname?: Array<{ String?: { sval?: string } }>;
+      constraints?: Array<{ Constraint?: { contype?: string } }>;
+    };
+    const hasConstraint = (node.constraints ?? []).some((constraint) => constraint.Constraint?.contype != null);
+    if (!hasConstraint) continue;
+    const names = (node.domainname ?? [])
+      .map((part) => part.String?.sval)
+      .filter((part): part is string => Boolean(part));
+    if (names.length === 0) continue;
+    domains.add(names.join('.').toLowerCase());
+    domains.add(names[names.length - 1].toLowerCase());
+  }
+  return domains;
+}
+
+function collectSnapshotDomainInfo(schemaLookup: SchemaLookup): {
+  constrainedDomains: Set<string>;
+  knownCustomTypes: Set<string>;
+} {
+  const constrainedDomains = new Set<string>();
+  const knownCustomTypes = new Set<string>();
+
+  for (const domain of schemaLookup.getDomains()) {
+    const exact = `${domain.schemaName}.${domain.domainName}`.toLowerCase();
+    const bare = domain.domainName.toLowerCase();
+    knownCustomTypes.add(exact);
+    knownCustomTypes.add(bare);
+    if (domain.hasConstraint) {
+      constrainedDomains.add(exact);
+      constrainedDomains.add(bare);
+    }
+  }
+
+  return { constrainedDomains, knownCustomTypes };
+}
+
+/**
+ * Filter checks/violations by per-rule enable/disable config.
+ * `enable` acts as whitelist (only listed rules run).
+ * `disable` acts as blacklist (listed rules suppressed).
+ */
+export function filterByRulesConfig<T extends { ruleId: string }>(items: T[], rules?: RulesConfig): T[] {
+  if (!rules) return items;
+  let filtered = items;
+
+  if (rules.enable && rules.enable.length > 0) {
+    const enableSet = new Set(rules.enable);
+    filtered = filtered.filter((item) => enableSet.has(item.ruleId));
+  }
+
+  if (rules.disable && rules.disable.length > 0) {
+    const disableSet = new Set(rules.disable);
+    filtered = filtered.filter((item) => !disableSet.has(item.ruleId));
+  }
+
+  return filtered;
+}
+
+export function applyRules(
+  stmt: ParsedStatement,
+  config: PgfenceConfig,
+  schemaLookup?: SchemaLookup,
+): CheckResult[] {
   const results: CheckResult[] = [];
   results.push(...checkAddColumn(stmt, config));
   results.push(...checkCreateIndex(stmt));
-  results.push(...checkAlterColumn(stmt, config));
+  results.push(...checkAlterColumn(stmt, config, schemaLookup));
   results.push(...checkAddConstraint(stmt));
+  results.push(...checkCreateTableConstraints(stmt));
   results.push(...checkDestructive(stmt));
   results.push(...checkRenameColumn(stmt, config));
   results.push(...checkBestPractices(stmt));
   results.push(...checkPreferRobustStmts(stmt));
+  results.push(...checkAlterEnum(stmt, config));
+  results.push(...checkReindex(stmt, config.minPostgresVersion));
+  results.push(...checkRefreshMatView(stmt));
+  results.push(...checkTrigger(stmt));
+  results.push(...checkPartition(stmt, config));
+  results.push(...checkProdFootguns(stmt));
+  results.push(...checkDomainConstraint(stmt));
   return results;
+}
+
+function isDataModifyingStatement(stmt: ParsedStatement): boolean {
+  switch (stmt.nodeType) {
+    case 'CopyStmt':
+    case 'DeleteStmt':
+    case 'InsertStmt':
+    case 'MergeStmt':
+    case 'UpdateStmt':
+      return true;
+    default:
+      return false;
+  }
 }
 
 /**
@@ -210,7 +445,7 @@ export function detectFormat(filePath: string, content: string): PgfenceConfig['
       return 'prisma';
     }
     // Check if it's inside a drizzle directory
-    if (filePath.includes('drizzle') || filePath.includes('drizzle')) {
+    if (filePath.includes('drizzle/') || filePath.includes('drizzle\\')) {
       return 'drizzle';
     }
     return 'sql';
@@ -221,7 +456,7 @@ export function detectFormat(filePath: string, content: string): PgfenceConfig['
     if (content.includes('MigrationInterface') || content.includes('queryRunner.query')) {
       return 'typeorm';
     }
-    // Check for strong Knex markers — require knex/trx reference alongside exports.up
+    // Check for strong Knex markers - require knex/trx reference alongside exports.up
     const hasKnexRef = content.includes('knex.raw') || content.includes('trx.raw') || content.includes('knex.schema');
     const hasKnexExport = content.includes('exports.up') && (content.includes('knex') || content.includes('Knex'));
     if (hasKnexRef || hasKnexExport) {
@@ -243,7 +478,7 @@ export function detectFormat(filePath: string, content: string): PgfenceConfig['
   );
 }
 
-async function extractSQL(
+export async function extractSQL(
   filePath: string,
   config: PgfenceConfig,
 ): Promise<ExtractionResult> {
@@ -251,7 +486,7 @@ async function extractSQL(
 
   if (format === 'auto') {
     // Need to read file for content-based detection
-    const content = await readFile(filePath, 'utf8');
+    const content = await readTextMigrationFile(filePath);
     format = detectFormat(filePath, content);
   }
 

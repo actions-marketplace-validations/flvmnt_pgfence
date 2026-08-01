@@ -5,7 +5,7 @@ export default tseslint.config(
   eslint.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    ignores: ['dist/', 'scripts/', 'tests/fixtures/', 'tests/cloud/', 'src/cloud/', 'src/agent/'],
+    ignores: ['dist/', 'scripts/', 'tests/fixtures/', 'tests/cloud/', 'tests/agent/', 'src/cloud/', 'src/agent/', 'packages/vscode-pgfence/'],
   },
   {
     files: ['src/**/*.ts'],
@@ -15,9 +15,16 @@ export default tseslint.config(
         'error',
         {
           patterns: [
-            { group: ['**/cloud/*', '**/cloud/**'], message: 'Cloud modules must not be imported from public code.' },
-            { group: ['**/agent/*', '**/agent/**'], message: 'Agent modules must not be imported from public code.' },
+            { group: ['**/cloud', '**/cloud/*', '**/cloud/**'], message: 'Cloud modules must not be imported from public code.' },
+            { group: ['**/agent', '**/agent/*', '**/agent/**'], message: 'Agent modules must not be imported from public code.' },
           ],
+        },
+      ],
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: "ImportExpression[source.value=/^\\.\\.?\\/(?:cloud|agent)(?:\\/|$)/]",
+          message: 'Local-only modules must not be dynamically imported from public code.',
         },
       ],
     },

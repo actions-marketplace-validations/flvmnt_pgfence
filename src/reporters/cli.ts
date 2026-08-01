@@ -1,5 +1,5 @@
 /**
- * CLI reporter — terminal table output with color-coded risk levels.
+ * CLI reporter: terminal table output with color-coded risk levels.
  *
  * Uses chalk for colors and cli-table3 for table formatting.
  */
@@ -9,6 +9,7 @@ import Table from 'cli-table3';
 import type { AnalysisResult, CheckResult, PgfenceConfig } from '../types.js';
 import { RiskLevel } from '../types.js';
 import { RISK_ORDER } from '../analyzer.js';
+import { summarizeCoverage, formatCoverageLine } from './coverage.js';
 
 function riskIndex(risk: RiskLevel): number {
   return RISK_ORDER.indexOf(risk);
@@ -44,8 +45,8 @@ export function reportCLI(results: AnalysisResult[], config: PgfenceConfig): str
   const lines: string[] = [];
 
   for (const result of results) {
-    const hasUnanalyzable = result.extractionWarnings?.some(w => w.message.includes('Unanalyzable'));
-    const displayRisk = (result.maxRisk === RiskLevel.SAFE && hasUnanalyzable) ? 'UNANALYZABLE' : result.maxRisk;
+    const hasUnanalyzable = result.extractionWarnings?.some(w => w.unanalyzable);
+    const displayRisk = hasUnanalyzable ? 'UNANALYZABLE' : result.maxRisk;
     const color = displayRisk === 'UNANALYZABLE' ? chalk.yellow : riskColor(result.maxRisk);
 
     lines.push('');
@@ -87,17 +88,22 @@ export function reportCLI(results: AnalysisResult[], config: PgfenceConfig): str
         style: { head: [], border: [] },
       });
 
-      // Group checks by statement string to avoid duplicate rows
-      const grouped = new Map<string, CheckResult[]>();
+      // Group only consecutive checks so repeated statements later in the file
+      // stay visible as distinct rows even when their SQL text matches.
+      const grouped: CheckResult[][] = [];
       for (const check of result.checks) {
-        if (!grouped.has(check.statement)) grouped.set(check.statement, []);
-        grouped.get(check.statement)!.push(check);
+        const lastGroup = grouped[grouped.length - 1];
+        if (!lastGroup || lastGroup[0].statement !== check.statement) {
+          grouped.push([check]);
+          continue;
+        }
+        lastGroup.push(check);
       }
 
       let i = 0;
       const notes: string[] = [];
 
-      for (const checkGroup of grouped.values()) {
+      for (const checkGroup of grouped) {
         const preview = checkGroup[0].statementPreview;
 
         let lockMode = checkGroup[0].lockMode;
@@ -150,8 +156,8 @@ export function reportCLI(results: AnalysisResult[], config: PgfenceConfig): str
       }
 
       // Safe rewrite recipes vs. Notes
-      const actualRewrites = result.checks.filter((c) => c.safeRewrite && c.risk !== RiskLevel.LOW && c.risk !== RiskLevel.SAFE);
-      const safeNotes = result.checks.filter((c) => c.safeRewrite && (c.risk === RiskLevel.LOW || c.risk === RiskLevel.SAFE));
+      const actualRewrites = result.checks.filter((c) => c.safeRewrite && (c.adjustedRisk ?? c.risk) !== RiskLevel.LOW && (c.adjustedRisk ?? c.risk) !== RiskLevel.SAFE);
+      const safeNotes = result.checks.filter((c) => c.safeRewrite && ((c.adjustedRisk ?? c.risk) === RiskLevel.LOW || (c.adjustedRisk ?? c.risk) === RiskLevel.SAFE));
 
       if (actualRewrites.length > 0) {
         lines.push('');
@@ -177,7 +183,7 @@ export function reportCLI(results: AnalysisResult[], config: PgfenceConfig): str
         }
       }
     } else {
-      const hasUnanalyzable = result.extractionWarnings?.some(w => w.message.includes('Unanalyzable'));
+      const hasUnanalyzable = result.extractionWarnings?.some(w => w.unanalyzable);
       if (hasUnanalyzable) {
         lines.push(chalk.yellow('  File contains unanalyzable statements requiring manual review.'));
       } else {
@@ -200,21 +206,10 @@ export function reportCLI(results: AnalysisResult[], config: PgfenceConfig): str
   }
 
   // Coverage summary (Trust Contract requirement)
-  const totalStatements = results.reduce((sum, r) => sum + r.statementCount, 0);
-  const dynamicWarnings = results.reduce(
-    (sum, r) => sum + (r.extractionWarnings?.length ?? 0),
-    0,
-  );
+  const coverage = summarizeCoverage(results);
   lines.push(chalk.bold('=== Coverage ==='));
   lines.push(`Postgres ruleset: PG${config.minPostgresVersion}+ (configurable)`);
-  const coveragePct = totalStatements > 0
-    ? Math.round(((totalStatements - dynamicWarnings) / totalStatements) * 100)
-    : 100;
-  lines.push(
-    `Analyzed: ${totalStatements} statements  |  ` +
-    `Unanalyzable: ${dynamicWarnings}  |  ` +
-    `Coverage: ${coveragePct}%`,
-  );
+  lines.push(formatCoverageLine(coverage));
   lines.push('');
 
   return lines.join('\n');

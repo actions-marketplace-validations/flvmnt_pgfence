@@ -1,0 +1,419 @@
+/**
+ * In-memory analysis API for the LSP server.
+ *
+ * Analyzes SQL content from a string (no file I/O) using the same
+ * rule engine as the CLI. Returns results with byte offset source ranges
+ * for diagnostic positioning.
+ */
+
+import { parseSQL } from '../parser.js';
+import type { ParsedStatement } from '../parser.js';
+import { applyRules, filterByRulesConfig, adjustRisk, detectFormat, RISK_ORDER } from '../analyzer.js';
+import { checkPolicies } from '../rules/policy.js';
+import { getStatementTableKey } from '../table-ref.js';
+import { loadSnapshot, loadSnapshotFile } from '../schema-snapshot.js';
+import { loadPlugins, runPluginPolicies, runPluginRules } from '../plugins.js';
+import { RiskLevel } from '../types.js';
+import type {
+  CheckResult,
+  ExtractionResult,
+  ExtractionWarning,
+  PgfenceConfig,
+  PolicyViolation,
+  RiskLevel as RiskLevelType,
+  TableStats,
+} from '../types.js';
+import type { SchemaLookup } from '../schema-snapshot.js';
+
+export interface AnalyzeTextOptions {
+  /** In-memory file content */
+  content: string;
+  /** File path (for format detection, not reading) */
+  filePath: string;
+  /** pgfence config */
+  config: PgfenceConfig;
+  /** Optional pre-loaded table stats */
+  tableStats?: TableStats[];
+}
+
+export interface SourceRange {
+  /** Byte offset of this result's start in the original content */
+  startOffset: number;
+  /** Byte offset of this result's end in the original content */
+  endOffset: number;
+}
+
+export interface AnalyzeTextResult {
+  checks: CheckResult[];
+  policyViolations: PolicyViolation[];
+  extractionWarnings: ExtractionWarning[];
+  maxRisk: RiskLevelType;
+  statementCount: number;
+  /** Set when the SQL could not be parsed */
+  parseError?: string;
+  /** Byte offset ranges in the original content for each check */
+  sourceRanges: SourceRange[];
+  /** Byte offset ranges for each policy violation (null for file-level) */
+  policySourceRanges: Array<SourceRange | null>;
+}
+
+function riskIndex(risk: RiskLevelType): number {
+  return RISK_ORDER.indexOf(risk);
+}
+
+function maxRiskLevel(a: RiskLevelType, b: RiskLevelType): RiskLevelType {
+  return riskIndex(a) >= riskIndex(b) ? a : b;
+}
+
+/**
+ * Extract SQL from in-memory content based on format.
+ * For raw SQL, returns content as-is. For ORM formats, uses extractors.
+ */
+async function extractSQLFromContent(
+  content: string,
+  filePath: string,
+  format: PgfenceConfig['format'],
+): Promise<ExtractionResult> {
+  if (format === 'sql' || format === 'prisma' || format === 'drizzle') {
+    // Strip UTF-8 BOM
+    let sql = content;
+    if (sql.charCodeAt(0) === 0xfeff) {
+      sql = sql.slice(1);
+    }
+    return { sql, warnings: [] };
+  }
+
+  switch (format) {
+    case 'typeorm': {
+      const { extractTypeORMSQLFromSource } = await import('../extractors/typeorm.js');
+      return extractTypeORMSQLFromSource(content, filePath);
+    }
+    case 'knex': {
+      const { extractKnexSQLFromSource } = await import('../extractors/knex.js');
+      return extractKnexSQLFromSource(content, filePath);
+    }
+    case 'sequelize': {
+      const { extractSequelizeSQLFromSource } = await import('../extractors/sequelize.js');
+      return extractSequelizeSQLFromSource(content, filePath);
+    }
+    default:
+      return { sql: content, warnings: [] };
+  }
+}
+
+/**
+ * Analyze SQL content in-memory and return results with source ranges.
+ */
+export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeTextResult> {
+  const { content, filePath, config, tableStats } = options;
+
+  const result: AnalyzeTextResult = {
+    checks: [],
+    policyViolations: [],
+    extractionWarnings: [],
+    maxRisk: RiskLevel.SAFE,
+    statementCount: 0,
+    sourceRanges: [],
+    policySourceRanges: [],
+  };
+
+  // Detect format
+  let format = config.format;
+  if (format === 'auto') {
+    try {
+      format = detectFormat(filePath, content);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      result.extractionWarnings.push({
+        filePath,
+        message: `Format auto-detection failed: ${message}. Treating as raw SQL.`,
+        line: 1,
+        column: 1,
+      });
+      format = 'sql';
+    }
+  }
+
+  // Extract SQL
+  let sql: string;
+  let autoCommit: boolean | undefined;
+  let extractedSourceRanges: SourceRange[] | undefined;
+  let extraction: ExtractionResult;
+  try {
+    extraction = await extractSQLFromContent(content, filePath, format);
+    sql = extraction.sql;
+    autoCommit = extraction.autoCommit;
+    extractedSourceRanges = extraction.sourceRanges;
+    result.extractionWarnings.push(...extraction.warnings);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    result.extractionWarnings.push({
+      message: `SQL extraction error: ${message}`,
+      filePath,
+      line: 1,
+      column: 1,
+      unanalyzable: true,
+    });
+    return result;
+  }
+
+  if (!sql.trim()) return result;
+
+  // Parse SQL
+  const stmts: ParsedStatement[] = [];
+  const statementSourceRanges: SourceRange[] = [];
+  try {
+    const parsed = await parseSQL(sql);
+    stmts.push(...parsed);
+    for (const [index, stmt] of parsed.entries()) {
+      statementSourceRanges.push(sourceRangeForStatement(stmt, index, extractedSourceRanges));
+    }
+  } catch (err) {
+    if (extraction.statements && extraction.statements.length > 1) {
+      for (const [index, piece] of extraction.statements.entries()) {
+        if (!piece.trim()) continue;
+        try {
+          const parsedPiece = await parseSQL(piece);
+          stmts.push(...parsedPiece);
+          for (const stmt of parsedPiece) {
+            statementSourceRanges.push(sourceRangeForStatement(stmt, index, extractedSourceRanges));
+          }
+        } catch (pieceErr) {
+          const message = pieceErr instanceof Error ? pieceErr.message : String(pieceErr);
+          const sourceRange = extractedSourceRanges?.[index];
+          result.extractionWarnings.push({
+            message: `SQL parse error: ${message}, this statement could not be analyzed`,
+            filePath,
+            line: sourceRange ? lineFromOffset(content, sourceRange.startOffset) : 1,
+            column: 1,
+            unanalyzable: true,
+          });
+        }
+      }
+      if (stmts.length === 0) {
+        const message = err instanceof Error ? err.message : String(err);
+        result.parseError = message;
+      }
+    } else {
+      const message = err instanceof Error ? err.message : String(err);
+      result.parseError = message;
+      result.extractionWarnings.push({
+        message: `SQL parse error: ${message}, this file could not be analyzed`,
+        filePath,
+        line: 1,
+        column: 1,
+        unanalyzable: true,
+      });
+      return result;
+    }
+  }
+
+  result.statementCount = stmts.length;
+
+  const schemaLookup: SchemaLookup | undefined = config.snapshotFile
+    ? loadSnapshot(await loadSnapshotFile(config.snapshotFile))
+    : undefined;
+  const plugins = config.plugins && config.plugins.length > 0
+    ? await loadPlugins(config.plugins)
+    : { rules: [], policies: [] };
+
+  // Track tables created in this migration
+  const createdTables = new Set<string>();
+  const writtenTables = new Set<string>();
+  const constrainedDomains = collectConstrainedDomains(stmts);
+  const knownCustomTypes = new Set<string>();
+  for (const domain of schemaLookup?.getDomains() ?? []) {
+    const exact = `${domain.schemaName}.${domain.domainName}`.toLowerCase();
+    const bare = domain.domainName.toLowerCase();
+    knownCustomTypes.add(exact);
+    knownCustomTypes.add(bare);
+    if (domain.hasConstraint) {
+      constrainedDomains.add(exact);
+      constrainedDomains.add(bare);
+    }
+  }
+  const ruleConfig: PgfenceConfig = (constrainedDomains.size > 0 || knownCustomTypes.size > 0)
+    ? { ...config, constrainedDomains, knownCustomTypes }
+    : config;
+  let unanalyzableParsedStatementCount = 0;
+
+  // Apply statement-level rules
+  for (const [stmtIndex, stmt] of stmts.entries()) {
+    const stmtTableKey = getStatementTableKey(stmt);
+    if (stmt.nodeType === 'CreateStmt' && stmtTableKey) {
+      createdTables.add(stmtTableKey);
+    }
+    if (stmtTableKey && isDataModifyingStatement(stmt)) {
+      writtenTables.add(stmtTableKey);
+    }
+
+    // Flag DO blocks/functions as unanalyzable
+    if (stmt.nodeType === 'DoStmt' || stmt.nodeType === 'CreateFunctionStmt' || stmt.nodeType === 'CreateProcedureStmt') {
+      // Compute actual line from statement offset
+      let warnLine = 1;
+      for (let j = 0; j < stmt.startOffset && j < sql.length; j++) {
+        if (sql.charCodeAt(j) === 10) warnLine++;
+      }
+      result.extractionWarnings.push({
+        message: 'Unanalyzable dynamic SQL block detected, manual review required',
+        filePath,
+        line: warnLine,
+        column: 0,
+        unanalyzable: true,
+      });
+      unanalyzableParsedStatementCount++;
+      continue;
+    }
+
+    const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup);
+    if (plugins.rules.length > 0) {
+      builtInChecks.push(...runPluginRules(plugins.rules, stmt, ruleConfig, result.extractionWarnings, filePath));
+    }
+    const rawChecks = filterByRulesConfig(builtInChecks, config.rules);
+    for (const check of rawChecks) {
+      // Inline ignore directives
+      if (stmt.ignoredRules?.includes('*') || stmt.ignoredRules?.includes(check.ruleId)) continue;
+      // Visibility: skip for newly-created tables
+      if (stmtTableKey && createdTables.has(stmtTableKey) && !writtenTables.has(stmtTableKey) && !check.appliesToNewTables) continue;
+      if (stmtTableKey && check.tableName) {
+        const checkTable = check.tableName.toLowerCase();
+        if (stmtTableKey === checkTable || stmtTableKey.endsWith(`.${checkTable}`)) {
+          check.tableKey = stmtTableKey;
+        }
+      }
+
+      result.checks.push(check);
+      result.sourceRanges.push(statementSourceRanges[stmtIndex]);
+    }
+  }
+  result.statementCount = Math.max(0, result.statementCount - unanalyzableParsedStatementCount);
+
+  // Apply policy checks
+  const accessExclusiveStatements = new Set(
+    result.checks
+      .filter((check) => check.lockMode === 'ACCESS EXCLUSIVE')
+      .map((check) => check.statement),
+  );
+  const builtInPolicies = checkPolicies(stmts, config, { autoCommit, accessExclusiveStatements });
+  if (plugins.policies.length > 0) {
+    builtInPolicies.push(...runPluginPolicies(plugins.policies, stmts, config, result.extractionWarnings, filePath));
+  }
+  const policies = filterByRulesConfig(builtInPolicies, config.rules);
+  result.policyViolations = policies;
+  // Map statement-level policies to their actual statement byte offsets;
+  // file-level policies (no statementIndex) get null.
+  result.policySourceRanges = policies.map((v) => {
+    if (v.statementIndex != null && v.statementIndex >= 0 && v.statementIndex < stmts.length) {
+      const s = stmts[v.statementIndex];
+      const index = stmts.indexOf(s);
+      return statementSourceRanges[index] ?? { startOffset: s.startOffset, endOffset: s.endOffset };
+    }
+    return null;
+  });
+
+  // Adjust risk with table stats
+  if (tableStats && tableStats.length > 0) {
+    const statsMap = new Map<string, TableStats>();
+    const counts = new Map<string, number>();
+    for (const s of tableStats) {
+      const lower = s.tableName.toLowerCase();
+      counts.set(lower, (counts.get(lower) ?? 0) + 1);
+    }
+    const ambiguous = new Set(
+      [...counts.entries()]
+        .filter(([, count]) => count > 1)
+        .map(([table]) => table),
+    );
+    for (const s of tableStats) {
+      const lower = s.tableName.toLowerCase();
+      statsMap.set(`${s.schemaName.toLowerCase()}.${lower}`, s);
+      if (!ambiguous.has(lower)) statsMap.set(lower, s);
+    }
+    for (const check of result.checks) {
+      const statsKeys = new Set<string>();
+      const primaryStatsKey = check.tableKey ?? check.tableName?.toLowerCase();
+      if (primaryStatsKey) statsKeys.add(primaryStatsKey);
+      for (const tableName of check.affectedTableNames ?? []) {
+        statsKeys.add(tableName.toLowerCase());
+      }
+      let adjustedRisk: RiskLevelType | undefined;
+      for (const statsKey of statsKeys) {
+        const stats = statsMap.get(statsKey);
+        if (stats) {
+          adjustedRisk = maxRiskLevel(adjustedRisk ?? check.risk, adjustRisk(check.risk, stats.rowCount));
+        }
+      }
+      if (adjustedRisk) check.adjustedRisk = adjustedRisk;
+    }
+  }
+
+  // Compute max risk
+  let maxRisk: RiskLevelType = RiskLevel.SAFE;
+  for (const check of result.checks) {
+    const effective = check.adjustedRisk ?? check.risk;
+    maxRisk = maxRiskLevel(maxRisk, effective);
+  }
+  for (const v of result.policyViolations) {
+    if (v.severity === 'error') maxRisk = maxRiskLevel(maxRisk, RiskLevel.HIGH);
+    else if (v.severity === 'warning') maxRisk = maxRiskLevel(maxRisk, RiskLevel.MEDIUM);
+  }
+  result.maxRisk = maxRisk;
+
+  return result;
+}
+
+function sourceRangeForStatement(
+  stmt: ParsedStatement,
+  index: number,
+  extractedSourceRanges?: SourceRange[],
+): SourceRange {
+  if (extractedSourceRanges) {
+    return (
+      extractedSourceRanges[index] ??
+      extractedSourceRanges[extractedSourceRanges.length - 1] ??
+      { startOffset: stmt.startOffset, endOffset: stmt.endOffset }
+    );
+  }
+  return { startOffset: stmt.startOffset, endOffset: stmt.endOffset };
+}
+
+function lineFromOffset(content: string, offset: number): number {
+  let line = 1;
+  for (let i = 0; i < offset && i < content.length; i++) {
+    if (content.charCodeAt(i) === 10) line++;
+  }
+  return line;
+}
+
+function collectConstrainedDomains(stmts: ParsedStatement[]): Set<string> {
+  const domains = new Set<string>();
+  for (const stmt of stmts) {
+    if (stmt.nodeType !== 'CreateDomainStmt') continue;
+    const node = stmt.node as {
+      domainname?: Array<{ String?: { sval?: string } }>;
+      constraints?: Array<{ Constraint?: { contype?: string } }>;
+    };
+    const hasConstraint = (node.constraints ?? []).some((constraint) => constraint.Constraint?.contype != null);
+    if (!hasConstraint) continue;
+    const names = (node.domainname ?? [])
+      .map((part) => part.String?.sval)
+      .filter((part): part is string => Boolean(part));
+    if (names.length === 0) continue;
+    domains.add(names.join('.').toLowerCase());
+    domains.add(names[names.length - 1].toLowerCase());
+  }
+  return domains;
+}
+
+function isDataModifyingStatement(stmt: ParsedStatement): boolean {
+  switch (stmt.nodeType) {
+    case 'CopyStmt':
+    case 'DeleteStmt':
+    case 'InsertStmt':
+    case 'MergeStmt':
+    case 'UpdateStmt':
+      return true;
+    default:
+      return false;
+  }
+}
