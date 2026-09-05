@@ -477,6 +477,31 @@ export class AddCheck implements MigrationInterface {
     });
   });
 
+  it('should escalate DROP INDEX risk using the parent table stats via schema snapshot', async () => {
+    const sql = 'DROP INDEX users_email_idx;';
+    await withTempSqlFile('pgfence-drop-index-stats-test', sql, async (tmpFile) => {
+      const results = await analyze(
+        [tmpFile],
+        {
+          ...defaultConfig,
+          requireLockTimeout: false,
+          requireStatementTimeout: false,
+          snapshotFile: fixture('pgfence-snapshot-sample.json'),
+          tableStats: [
+            { schemaName: 'public', tableName: 'users', rowCount: 20_000_000, totalBytes: 1_000_000 },
+          ],
+        },
+      );
+      const dropCheck = results[0].checks.find((check) => check.ruleId === 'drop-index-not-concurrent');
+
+      expect(dropCheck).toBeDefined();
+      // The index resolves to its parent table "users" (20M rows) via the schema
+      // snapshot, so a bare DROP INDEX escalates from MEDIUM to CRITICAL.
+      expect(dropCheck!.tableName).toBe('users');
+      expect(dropCheck!.adjustedRisk).toBe(RiskLevel.CRITICAL);
+    });
+  });
+
   it('should exclude DO blocks from analyzed coverage while surfacing UNKNOWN', async () => {
     const sql = `DO $$ BEGIN EXECUTE 'DROP TABLE users'; END $$;`;
     await withTempSqlFile('pgfence-do-coverage-test', sql, async (tmpFile) => {
@@ -720,6 +745,31 @@ ALTER TABLE users ADD COLUMN tick_at timestamptz DEFAULT clock_timestamp();`;
   it('should auto-detect Prisma migrations safely', () => {
     expect(detectFormat('prisma/migrations/init/migration.sql', '')).toBe('prisma');
     expect(detectFormat('prisma\\migrations\\init\\migration.sql', '')).toBe('prisma');
+  });
+
+  it('should auto-detect aliased TypeORM and object-style Knex migrations', () => {
+    const typeorm = `export class M {
+  async up(qr) {
+    await qr.query('DROP TABLE users');
+  }
+}`;
+    const knex = `module.exports = {
+  async up(knex) {
+    const { raw } = knex;
+    await raw('DROP TABLE users');
+  }
+};`;
+
+    expect(detectFormat('migrations/001.ts', typeorm)).toBe('typeorm');
+    expect(detectFormat('migrations/001.js', knex)).toBe('knex');
+  });
+
+  it('should auto-detect Kysely migrations from the kysely import', () => {
+    const kysely = `import { sql, type Kysely } from 'kysely';
+export async function up(db: Kysely<any>): Promise<void> {
+  await sql\`ALTER TABLE users ADD COLUMN age integer\`.execute(db);
+}`;
+    expect(detectFormat('migrations/001.ts', kysely)).toBe('kysely');
   });
 
   it('should throw error for unknown ts formats without proper imports', () => {
@@ -2517,6 +2567,27 @@ export class Mig implements MigrationInterface {
       expect(r.maxRisk).toBe(RiskLevel.CRITICAL);
       // The invalid statement is surfaced, not silently dropped.
       expect(r.extractionWarnings?.some((w) => w.unanalyzable)).toBe(true);
+    });
+  });
+
+  it('maps fallback parse warnings to the original ORM source line', async () => {
+    const source = `import { MigrationInterface, QueryRunner } from "typeorm";
+export class Mig implements MigrationInterface {
+  async up(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query("CREATE TABLE ok_table (id integer)");
+    await queryRunner.query("THIS IS NOT VALID SQL AT ALL");
+    await queryRunner.query("DROP TABLE users");
+  }
+}
+`;
+    await withTempFileExt('.ts', source, async (file) => {
+      const results = await analyze([file], { ...defaultConfig, format: 'typeorm' });
+      const warning = results[0].extractionWarnings?.find((w) =>
+        w.unanalyzable && w.message.includes('SQL parse error'),
+      );
+      expect(warning).toBeDefined();
+      expect(warning!.line).toBe(5);
+      expect(warning!.column).toBeGreaterThan(1);
     });
   });
 
